@@ -23,6 +23,8 @@ Press **ask** on a file to attach its diff to your next prompt. Test and generat
 
 **In a link pane**, the `links` button above the prompt (or `/session-delta links`) lists the links (http and https) in Claude's replies in this session, in the order they appeared. Each row shows the link's name, with the URL dimmed below it. The name is the text of a Markdown link `[name](URL)`, or else is made from the URL (on GitHub, the repository and the pull request or issue number and so on; elsewhere, "host › last part of the path"). A link that appears more than once gets one row. The pane starts at the 20 most recent links and pages back to older ones.
 
+![The link pane, each row showing the link's name with its URL dimmed below it](screenshot-links-en.png)
+
 ## Requirements
 
 - This plugin is a mod built on function hooks. Enable them with the `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1` environment variable (for example in the `env` field of `settings.json`).

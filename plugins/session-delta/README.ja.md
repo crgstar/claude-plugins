@@ -23,6 +23,8 @@
 
 **リンク一覧のペイン**では、プロンプト上の `links` ボタン (または `/session-delta links`) で、このセッションの Claude の返答に出てきたリンク (http / https) を、出てきた順に並べます。各行にはリンクの名前を出し、その下に URL を薄く添えます。名前は、Markdown のリンク `[名前](URL)` ならその文字列、それ以外は URL の形から作ります (GitHub ならリポジトリ名や PR・Issue の番号、ほかは「ホスト › パスの最後の部分」)。同じリンクが何度出ても 1 行にまとめます。最新の 20 件から表示し、古い側へページを送れます。
 
+![リンク一覧のペイン。各行にリンクの名前を出し、その下に URL を薄く添えたところ](screenshot-links-ja.png)
+
 ## 前提
 
 - function hooks を使う mod です。環境変数 `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1` で有効にしてください (`settings.json` の `env` 等)。
