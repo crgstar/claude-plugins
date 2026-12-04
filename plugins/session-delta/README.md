@@ -2,7 +2,7 @@
 
 [日本語](README.ja.md)
 
-Shows what Claude changed in your session, in two places.
+Shows what Claude changed in your session, in two places. It also lists the links in Claude's replies in a pane.
 
 **In the conversation**, the results of Edit and Write are drawn side by side: the old lines on the left, the new lines on the right, and a faint hatch where one side has no line. The row above each diff has two buttons:
 
@@ -21,6 +21,8 @@ Press **ask** on a file to attach its diff to your next prompt. Test and generat
 
 ![The change list in the pane, with one file's diff expanded](screenshot-pane-en.png)
 
+**In a link pane**, the `links` button above the prompt (or `/session-delta links`) lists the links (http and https) in Claude's replies in this session, in the order they appeared. Each row shows the link's name, with the URL dimmed below it. The name is the text of a Markdown link `[name](URL)`, or else is made from the URL (on GitHub, the repository and the pull request or issue number and so on; elsewhere, "host › last part of the path"). A link that appears more than once gets one row. The pane starts at the 20 most recent links and pages back to older ones.
+
 ## Requirements
 
 - This plugin is a mod built on function hooks. Enable them with the `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1` environment variable (for example in the `env` field of `settings.json`).
@@ -38,6 +40,7 @@ claude plugin install session-delta@crgstar
 | Command | What it does |
 |---|---|
 | `/session-delta` | Opens the change list |
+| `/session-delta links` | Opens the link list |
 | `/session-delta off` | Leaves diffs in the conversation to the standard view |
 | `/session-delta on` | Draws diffs in the conversation side by side again |
 | `/session-delta colors` | Opens the color options for diffs |
@@ -49,5 +52,7 @@ claude plugin install session-delta@crgstar
 - A file outside git that Claude edited before the plugin was loaded in that session shows "diff unavailable", since there is no copy of its earlier content.
 - Claude Code does not let plugins run commands that name its settings files, so changes to those files show "diff unavailable".
 - Diffs too large to draw are left to the standard view.
+- The link list holds only links in the text of Claude's replies. Links in your messages and in tool inputs and outputs (search results, command output, subagent reports and so on) are not listed.
+- The link list is saved with the conversation. A resumed session continues it, and `/clear` empties it. Links from replies that a compaction removed from the conversation stay listed. Replies from before the plugin was loaded are read only from the newest 4096 entries of the conversation, so links in older replies, or in replies a compaction removed, are not listed. When the list outgrows what can be saved, the oldest links are dropped.
 - The colors assume a dark terminal background.
 - Text is shown in Japanese or English. The `language` setting of Claude Code decides it when set (Japanese → Japanese, anything else → English); otherwise the system locale (`LC_ALL`, `LC_MESSAGES`, `LANG`) does.

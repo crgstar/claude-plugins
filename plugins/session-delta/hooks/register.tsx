@@ -1,10 +1,11 @@
 import { atom, memberOf, read, update } from 'claude-code'
 import type { CoreEngineInterface, Register } from 'claude-code'
 
-import type { DiffBase, DiffMode, NoiseKind, Overview, OverviewFile, PaneLayout } from '../types'
+import type { DiffBase, DiffMode, LinkLedger, NoiseKind, Overview, OverviewFile, PaneLayout } from '../types'
 import { diffSourceOf, fitHatch, HATCH, levelLabel, planView, pressTarget, toRows, treeCost, TREE_BUDGET, type Cell, type Hunk, type Row } from './diff'
 import { cellWidth, DEFAULT_STYLE, expandTabs, HATCH_COLOR, isStyle, numberWidth, STYLES, styleSpec, TERMINAL_BG, wordSpans, type Span, type StyleSpec } from './look'
 import { MESSAGES, pickLocale, posixLocaleOf, type Locale, type Messages } from './locale'
+import { checkLedger, linkName, linkPage, mergeLinks } from './links'
 import { GitUnavailable, loadOverview } from './overview'
 import { autoDelay, nextPace, type Pace } from './pace'
 import { askText } from './turns'
@@ -16,6 +17,7 @@ const LAYOUT_KEY = 'paneLayout'
 const CHAT_LAYOUT_KEY = 'chatLayout'
 const LOOK_PANE = 'session-delta-look'
 const OVERVIEW_PANE = 'session-delta-overview'
+const LINKS_PANE = 'session-delta-links'
 
 const mode = atom({ plugin: 'session-delta', key: 'mode' } as const, 'split' as DiffMode)
 const style = atom({ plugin: 'session-delta', key: 'style' } as const, DEFAULT_STYLE)
@@ -32,12 +34,16 @@ const earlierOpen = atom({ plugin: 'session-delta', key: 'earlierOpen' } as cons
 const asked = atom({ plugin: 'session-delta', key: 'asked' } as const, [] as string[], { shape: 'asked-1' })
 const turn = atom({ plugin: 'session-delta', key: 'turn' } as const, '')
 const loading = atom({ plugin: 'session-delta', key: 'loading' } as const, false)
+const links = atom({ plugin: 'session-delta', key: 'links' } as const, { links: [] } as LinkLedger, { shape: 'links-1' })
+const linksOpen = atom({ plugin: 'session-delta', key: 'linksOpen' } as const, false)
+const linksPage = atom({ plugin: 'session-delta', key: 'linksPage' } as const, 0)
 const BASE_KEY = 'base'
 const BASE_IDS: readonly DiffBase[] = ['session', 'branch']
 const isBase = (v: unknown): v is DiffBase => BASE_IDS.includes(v as DiffBase)
 
 type OverviewEngine = Pick<CoreEngineInterface, 'session' | 'process' | 'fs' | 'settings' | 'env' | 'state' | 'ui' | 'clock'>
 type LocaleEngine = Pick<CoreEngineInterface, 'settings' | 'env'>
+type LinksEngine = Pick<CoreEngineInterface, 'session' | 'state' | 'clock'>
 
 const quiet = <T,>(read: () => Promise<T>) => Promise.resolve().then(read).catch(() => undefined)
 
@@ -141,6 +147,67 @@ async function toggleOverview($: OverviewEngine) {
   await $.ui.close({ id: OVERVIEW_PANE }).catch(() => undefined)
 }
 
+// 最後に読んだ行の uuid。モジュールの読み込み直しで消えても、読める範囲を読み直すだけで済むので保存しない。
+let linksCursor: string | undefined
+let linksSync: Promise<void> | null = null
+let linksAgain = false
+// session.end で会話が替わるたびに進める。読んでいる途中で替わったら、前の会話の行を新しい会話の台帳に書かない。
+let linksEra = 0
+
+/**
+ * 前回読んだ行より後の会話の記録から、Claude の返答に出てきたリンクを台帳に足す。
+ * 前回の行が読めない（圧縮や巻き戻しのあと）ときは、新しいほうから 4096 行を読み直す。台帳にあるリンクは足さないので、読み直しても重ならない。
+ * 台帳は会話の記録と一緒に残すので、圧縮で記録から消えたリンクも残る。
+ */
+function syncLinks($: LinksEngine): Promise<void> {
+  if (linksSync !== null) {
+    linksAgain = true
+    return linksSync
+  }
+  const run = async () => {
+    do {
+      linksAgain = false
+      const era = linksEra
+      const after = linksCursor === undefined ? null : await $.session.messages({ after: linksCursor }).catch(() => null)
+      const rows = Array.isArray(after) ? after : await $.session.messages({ last: 4096 })
+      if (era !== linksEra || !Array.isArray(rows) || rows.length === 0) continue
+      const held = checkLedger(await read($, links))
+      if (era !== linksEra) continue
+      if (mergeLinks(held, rows) !== held) await update($, links, current => mergeLinks(checkLedger(current), rows), { lasts: 'transcript' })
+      if (era === linksEra) linksCursor = rows.at(-1)!.uuid ?? linksCursor
+    } while (linksAgain)
+  }
+  linksSync = run().finally(() => {
+    linksSync = null
+  })
+  return linksSync
+}
+
+function scheduleLinks($: LinksEngine) {
+  $.clock.after(0, () => {
+    syncLinks($).catch(() => undefined)
+  })
+}
+
+/** 押した時点の台帳の件数でページを送る。描いたときの件数を使うと、その後に増減した台帳の範囲の外にページが残る。 */
+async function stepLinksPage($: LinksEngine, step: 1 | -1) {
+  const total = checkLedger(await read($, links)).links.length
+  await update($, linksPage, p => linkPage(total, p).page + step)
+}
+
+async function openLinks($: OverviewEngine) {
+  await update($, linksOpen, () => true)
+  await update($, linksPage, () => 0)
+  await $.ui.open({ id: LINKS_PANE, title: (await messagesOf($)).linksTitle })
+  scheduleLinks($)
+}
+
+async function toggleLinks($: OverviewEngine) {
+  if (!(await read($, linksOpen))) return openLinks($)
+  await update($, linksOpen, () => false)
+  await $.ui.close({ id: LINKS_PANE }).catch(() => undefined)
+}
+
 /**
  * 送信時に、ask を押したファイルを、添える（ready）・次の送信に回す（waiting）・外す（dropped）に分ける。
  * fresh が false（一覧が最後の書き換えより前のもの）なら、一覧に無いか差分が無いファイルも、読み直せば出るかもしれないので外さずに次に回し、
@@ -238,7 +305,7 @@ export const toggled = (list: readonly string[], path: string) =>
 const isMode = (v: unknown): v is DiffMode => v === 'split' || v === 'original'
 const isLayout = (v: unknown): v is PaneLayout => v === 'unified' || v === 'split'
 
-export type CommandIntent = { mode: DiffMode } | { open: 'look' | 'overview' } | null
+export type CommandIntent = { mode: DiffMode } | { open: 'look' | 'overview' | 'links' } | null
 
 export function commandIntent(args: string): CommandIntent {
   const word = args.trim()
@@ -246,6 +313,7 @@ export function commandIntent(args: string): CommandIntent {
   if (word === 'on') return { mode: 'split' }
   if (word === 'off') return { mode: 'original' }
   if (word === 'colors') return { open: 'look' }
+  if (word === 'links') return { open: 'links' }
   return null
 }
 
@@ -386,6 +454,9 @@ function hunksTree(el: El, path: string, hunks: readonly Hunk[], gaps: readonly 
 
 export const register: Register = on => {
   localeRead = null
+  linksCursor = undefined
+  linksSync = null
+  linksAgain = false
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'session-delta', description: (await messagesOf($)).command.description })
     const savedMode = await $.store.get(MODE_KEY)
@@ -401,7 +472,9 @@ export const register: Register = on => {
     // mod の読み込み直しでは ui.close フックが動かず、overviewOpen が true のまま残って帯のボタンが閉じる側にしか動かなくなる。
     // そのため session.start で false に戻す。
     await update($, overviewOpen, () => false)
+    await update($, linksOpen, () => false)
     await update($, loading, () => false)
+    scheduleLinks($)
     await $.clock
       .now()
       .then(now => removeStale($, now))
@@ -415,8 +488,9 @@ export const register: Register = on => {
     if (intent === null) return { text: m.command.badArgs }
     if ('open' in intent) {
       if (intent.open === 'look') await $.ui.open({ id: LOOK_PANE, title: m.lookTitle })
+      else if (intent.open === 'links') await openLinks($)
       else await openOverview($)
-      return { text: intent.open === 'look' ? m.command.openedLook : m.command.openedOverview }
+      return { text: { look: m.command.openedLook, overview: m.command.openedOverview, links: m.command.openedLinks }[intent.open] }
     }
     await update($, mode, () => intent.mode)
     await $.store.set(MODE_KEY, intent.mode)
@@ -652,6 +726,49 @@ export const register: Register = on => {
     )
   })
 
+  on('ui.render', { component: 'Pane', requestId: LINKS_PANE }, async ($, e) => {
+    const { Box, Text, Button, Link } = $.ui.resolve(e)
+    const [held, page, m] = await Promise.all([read($, links), read($, linksPage), messagesOf($)])
+    const ledger = checkLedger(held)
+    const total = ledger.links.length
+    const view = linkPage(total, page)
+    const width = String(view.end).length
+    return (
+      <Box flexDirection="column" backgroundColor={TERMINAL_BG} minHeight={e.props.scroll.bodyRows}>
+        <Text dimColor>{total === 0 ? m.noLinks : m.linkCount(total)}</Text>
+        {(ledger.dropped ?? 0) > 0 && <Text dimColor>{m.linksDropped(ledger.dropped!)}</Text>}
+        {view.pages > 1 && (
+          <Box flexDirection="row" gap={1}>
+            {view.page < view.pages - 1 && (
+              <Button key="links-older" plain dimColor onPress={() => stepLinksPage($, 1)}>
+                {m.olderLinks}
+              </Button>
+            )}
+            <Text dimColor>{m.linkSpan(view.start + 1, view.end, total)}</Text>
+            {view.page > 0 && (
+              <Button key="links-newer" plain dimColor onPress={() => stepLinksPage($, -1)}>
+                {m.newerLinks}
+              </Button>
+            )}
+          </Box>
+        )}
+        <Box flexDirection="column" marginTop={1}>
+          {ledger.links.slice(view.start, view.end).map((link, i) => (
+            <Box key={`link-${view.start + i}`} flexDirection="row">
+              <Text dimColor>{`${String(view.start + i + 1).padStart(width)} `}</Text>
+              <Box flexDirection="column" flexShrink={1}>
+                <Link href={link.href}>{linkName(link)}</Link>
+                <Text dimColor wrap="truncate-end">
+                  {link.href}
+                </Text>
+              </Box>
+            </Box>
+          ))}
+        </Box>
+      </Box>
+    )
+  })
+
   // 書き換えが続くときに読み直しを重ねないよう、最後の呼び出しから少し待ってから 1 回だけ読み直す。
   let pending: { cancel: () => void } | null = null
 
@@ -709,6 +826,28 @@ export const register: Register = on => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
+  on('ui.close', { id: LINKS_PANE }, async ($, e, next) => {
+    await update($, linksOpen, () => false)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('turn.complete', async ($, e, next) => {
+    const result = await next(e)
+    if (e.agentId === undefined) scheduleLinks($)
+    return result
+  }).catch(($, e, next) => next(e))
+
+  // /clear と再開では会話が入れ替わるので台帳を空にする。再開した会話に残した台帳があれば、このあとエンジンが戻す。
+  on('session.end', async ($, e, next) => {
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      linksEra++
+      linksCursor = undefined
+      await update($, links, () => ({ links: [] }), { lasts: 'transcript' })
+      await update($, linksPage, () => 0)
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
   on('tool.call', async ($, e, next) => {
     // Claude Code は古いツール結果から編集前の中身を消すので、変更一覧で比べる中身は書き換えの前に自分で読んでおく。
     const capture =
@@ -739,9 +878,12 @@ export const register: Register = on => {
     const { Box, Button } = $.ui.resolve(e)
     const askCount = (await read($, asked)).length
     return (
-      <Box>
+      <Box flexDirection="row" gap={1}>
         <Button key="open-diff" dimColor onPress={() => toggleOverview($)}>
           {askCount > 0 ? `diff · ask ${askCount}` : 'diff'}
+        </Button>
+        <Button key="open-links" dimColor onPress={() => toggleLinks($)}>
+          links
         </Button>
       </Box>
     )

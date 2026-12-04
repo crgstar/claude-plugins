@@ -41,6 +41,12 @@ export type Overview = {
   note?: string
 }
 
+/** Claude の返答に出てきたリンク。label は `[label](href)` の label で、地の文の URL には無い。 */
+export type LinkEntry = { href: string; label?: string }
+
+/** 出てきた順のリンクの台帳。dropped は、台帳の保存上限を超えて外した古いリンクの数。 */
+export type LinkLedger = { links: LinkEntry[]; dropped?: number }
+
 declare module 'claude-code' {
   interface PluginState {
     'session-delta': {
@@ -66,6 +72,10 @@ declare module 'claude-code' {
       /** 空文字はいまの変更。それ以外は turns の id で、そのターンの Edit / Write。 */
       turn: string
       loading: boolean
+      /** 会話の記録と一緒に残す（lasts: 'transcript'）。 */
+      links: Shaped<LinkLedger>
+      linksOpen: boolean
+      linksPage: number
     }
   }
 }

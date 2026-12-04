@@ -55,12 +55,13 @@ const stubStore = (on: On, saved?: string) => {
   on('command.register', () => ({ value: { command: 'session-delta' } }))
 }
 
-test('引数なしは変更一覧、on と off は左右表示の向き、colors は色の案、ほかは受け付けない', () => {
+test('引数なしは変更一覧、on と off は左右表示の向き、colors は色の案、links はリンク一覧、ほかは受け付けない', () => {
   expect(commandIntent('')).toEqual({ open: 'overview' })
   expect(commandIntent(' ')).toEqual({ open: 'overview' })
   expect(commandIntent('on')).toEqual({ mode: 'split' })
   expect(commandIntent('off')).toEqual({ mode: 'original' })
   expect(commandIntent('colors')).toEqual({ open: 'look' })
+  expect(commandIntent('links')).toEqual({ open: 'links' })
   expect(commandIntent('session')).toBe(null)
   expect(commandIntent('all')).toBe(null)
 })
@@ -1282,4 +1283,203 @@ test('一覧の見積もりは、表示するファイルの行ごとに 22 ノ�
   const folded = listCost(data, false)
   expect(listCost(data, true).nodes - folded.nodes).toBe(22)
   expect(folded.nodes - listCost({ groups: [{ title: 'r', files: [], earlier: [file('c')] }], turns: [] }, false).nodes).toBe(44)
+})
+
+const LINKS_PANE = { ...LOOK, requestId: 'session-delta-links', props: { ...LOOK.props, title: 'リンク' } }
+
+const LINK_MESSAGES: SessionMessage[] = [
+  { role: 'user', text: 'https://example.com/from-user を見て', toolUses: [], uuid: 'm1' },
+  { role: 'assistant', text: '[PR #12](https://github.com/o/r/pull/12) を作りました。', toolUses: [], uuid: 'm2' },
+  {
+    role: 'assistant',
+    text: '',
+    toolUses: [{ tool_use_id: 't1', tool: 'WebFetch', input: { url: 'https://example.com/input' }, text: 'https://example.com/output' }],
+    uuid: 'm3',
+  },
+  { role: 'assistant', text: '参考: https://docs.example.com/a', toolUses: [], uuid: 'm4' },
+]
+
+const reply = (uuid: string, text: string): SessionMessage => ({ role: 'assistant', text, toolUses: [], uuid })
+
+const stubLinks = (on: On, rows: SessionMessage[] = LINK_MESSAGES) => {
+  const clock = mock.clock(on)
+  stubStore(on)
+  on('settings.read', () => ({ value: { language: 'Japanese' } }))
+  on('env.get', () => ({ value: undefined }))
+  // gate は読んだ行を返すのを待たせる。読み始めてから返すまでの間に会話が替わる場合を作る。
+  const convo = { rows, gate: Promise.resolve() }
+  const reads: ({ after: string } | { last: number | undefined })[] = []
+  on('session.messages', async (_, e) => {
+    reads.push(e.after !== undefined ? { after: e.after } : { last: e.last })
+    const rows = convo.rows
+    await convo.gate
+    if (e.after === undefined) return { value: rows.slice(-(e.last ?? 4096)) }
+    const i = rows.findIndex(r => r.uuid === e.after)
+    return { value: i < 0 ? { deny: `${e.after} is gone` } : rows.slice(i + 1) }
+  })
+  const writes: (string | undefined)[] = []
+  on('state.set', (_, e, next) => {
+    if (e.key === 'links') writes.push(e.lasts)
+    return next(e)
+  })
+  const opened: string[] = []
+  on('ui.open', (_, e) => {
+    opened.push(e.id)
+    return { value: { isPlaced: true } }
+  })
+  on('ui.close', () => ({ value: undefined }))
+  on('turn.complete', () => ({ text: '' }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  return { clock, convo, reads, writes, opened }
+}
+
+const TURN_DONE = { answer: '', durationMs: 1, isAborted: false, turnId: 't', reason: 'answer' } as const
+
+const shownHrefs = async ($: Engine) => {
+  const pane = await $.ui.mount({ ...LINKS_PANE, surface: 'terminal' })
+  const hrefs = (await pane.findAll({ type: 'Link' })).map(l => l.props.href)
+  await pane.unmount()
+  return hrefs
+}
+
+test('帯の links ボタンでリンク一覧を開き、Claude の返答に出てきたリンクだけを出てきた順に、名前をリンクにして URL を薄く並べる', async ($, on) => {
+  const { clock, opened } = stubLinks(on)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(labelOf(await band.find({ key: 'open-links' }))).toBe('links')
+  await band.press({ key: 'open-links' })
+  await band.unmount()
+  await clock.settle()
+  expect(opened).toEqual(['session-delta-links'])
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const pane = await $.ui.mount({ ...LINKS_PANE, surface })
+    const found = await pane.findAll({ type: 'Link' })
+    expect(found.map(l => l.props.href)).toEqual(['https://github.com/o/r/pull/12', 'https://docs.example.com/a'])
+    expect(found.map(l => l.children)).toEqual([['PR #12'], ['docs.example.com › a']])
+    expect(await pane.find({ type: 'Text', text: 'https://docs.example.com/a' })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: 'リンク 2 件' })).toBeDefined()
+    await pane.unmount()
+  }
+})
+
+test('/session-delta links でリンク一覧を開く', async ($, on) => {
+  const { clock, opened } = stubLinks(on)
+  const ran = await $.command.run({ ...RUN, command: 'session-delta', args: 'links' })
+  expect(ran.text).toBe('リンク一覧を開きました')
+  await clock.settle()
+  expect(opened).toEqual(['session-delta-links'])
+})
+
+test('リンクが無ければ、無いことだけを出す', async ($, on) => {
+  const { clock } = stubLinks(on, [reply('m1', 'リンクなし')])
+  await $.command.run({ ...RUN, command: 'session-delta', args: 'links' })
+  await clock.settle()
+  const pane = await $.ui.mount({ ...LINKS_PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: 'Claude の返答にリンクはまだありません' })).toBeDefined()
+  expect(await pane.findAll({ type: 'Link' })).toHaveLength(0)
+  await pane.unmount()
+})
+
+test('メインのターンが終わるたびに前回読んだ行より後だけを読み、台帳は会話の記録と一緒に残す。サブエージェントのターンでは読まない', async ($, on) => {
+  const { clock, convo, reads, writes } = stubLinks(on)
+  await $.turn.complete(TURN_DONE)
+  await clock.settle()
+  expect(reads).toEqual([{ last: 4096 }])
+
+  convo.rows = [...convo.rows, reply('m5', 'https://example.com/new')]
+  await $.turn.complete({ ...TURN_DONE, agentId: 'agent-1' })
+  await clock.settle()
+  expect(reads).toHaveLength(1)
+
+  await $.turn.complete(TURN_DONE)
+  await clock.settle()
+  expect(reads.at(-1)).toEqual({ after: 'm4' })
+  expect(await shownHrefs($)).toEqual(['https://github.com/o/r/pull/12', 'https://docs.example.com/a', 'https://example.com/new'])
+
+  await $.turn.complete(TURN_DONE)
+  await clock.settle()
+  expect(reads.at(-1)).toEqual({ after: 'm5' })
+  expect(writes).toEqual(['transcript', 'transcript'])
+})
+
+test('前回読んだ行が記録から消えていたら読める範囲を読み直し、台帳にあるリンクは重ねず、消えた行のリンクも残す', async ($, on) => {
+  const { clock, convo, reads } = stubLinks(on)
+  await $.turn.complete(TURN_DONE)
+  await clock.settle()
+  convo.rows = [
+    { role: 'user', text: 'これまでの要約', toolUses: [], uuid: 's1' },
+    reply('n1', '再掲 https://docs.example.com/a と https://example.com/after'),
+  ]
+  await $.turn.complete(TURN_DONE)
+  await clock.settle()
+  expect(reads.slice(1)).toEqual([{ after: 'm4' }, { last: 4096 }])
+  expect(await shownHrefs($)).toEqual(['https://github.com/o/r/pull/12', 'https://docs.example.com/a', 'https://example.com/after'])
+})
+
+test('/clear で会話が替わったら、リンク一覧を空にする', async ($, on) => {
+  const { clock, convo } = stubLinks(on)
+  await $.turn.complete(TURN_DONE)
+  await clock.settle()
+  convo.rows = []
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
+  expect(await shownHrefs($)).toEqual([])
+  convo.rows = [reply('c1', 'https://example.com/fresh')]
+  await $.turn.complete(TURN_DONE)
+  await clock.settle()
+  expect(await shownHrefs($)).toEqual(['https://example.com/fresh'])
+})
+
+test('会話の記録を読んでいる途中で /clear されたら、前の会話のリンクを新しい会話の台帳に書かない', async ($, on) => {
+  const { clock, convo, reads } = stubLinks(on)
+  let release = () => {}
+  convo.gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  await $.turn.complete(TURN_DONE)
+  await clock.settle()
+  expect(reads).toEqual([{ last: 4096 }])
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
+  convo.rows = [reply('c1', 'https://example.com/fresh')]
+  release()
+  await clock.settle()
+  expect(await shownHrefs($)).toEqual([])
+  await $.turn.complete(TURN_DONE)
+  await clock.settle()
+  expect(await shownHrefs($)).toEqual(['https://example.com/fresh'])
+})
+
+test('会話の記録から戻った台帳に描けないリンクがあっても、ほかのリンクを描く', async ($, on) => {
+  stubLinks(on, [])
+  const kept = { links: [{ href: `https://example.com/${'a'.repeat(2100)}` }, { href: 'https://example.com/ok' }] }
+  on('state.get', (_, e, next) => (e.key === 'links' ? { value: { value: { shape: 'links-1', value: kept }, version: 1 } } : next(e)))
+  expect(await shownHrefs($)).toEqual(['https://example.com/ok'])
+})
+
+test('リンクが 20 件を超えたら最新の 20 件から出し、古い側へページを送れる', async ($, on) => {
+  const rows = Array.from({ length: 45 }, (_, i) => reply(`r${i + 1}`, `https://example.com/${i + 1}`))
+  const { clock } = stubLinks(on, rows)
+  await $.command.run({ ...RUN, command: 'session-delta', args: 'links' })
+  await clock.settle()
+  const pane = await $.ui.mount({ ...LINKS_PANE, surface: 'terminal' })
+  const hrefs = async () => (await pane.findAll({ type: 'Link' })).map(l => l.props.href)
+  expect((await hrefs()).at(0)).toBe('https://example.com/26')
+  expect((await hrefs()).at(-1)).toBe('https://example.com/45')
+  expect(await pane.find({ type: 'Text', text: '26–45 / 45' })).toBeDefined()
+  expect(await pane.find({ key: 'links-newer' })).toBeUndefined()
+  await pane.press({ key: 'links-older' })
+  await pane.press({ key: 'links-older' })
+  expect(await hrefs()).toEqual(['https://example.com/1', 'https://example.com/2', 'https://example.com/3', 'https://example.com/4', 'https://example.com/5'])
+  expect(await pane.find({ type: 'Text', text: '1 ' })).toBeDefined()
+  expect(await pane.find({ key: 'links-older' })).toBeUndefined()
+  await pane.press({ key: 'links-newer' })
+  expect((await hrefs()).at(0)).toBe('https://example.com/6')
+  await pane.unmount()
+})
+
+test('エンコードして 2048 文字ちょうどのリンクは描き、超えるリンクは載せずにほかのリンクを描く', async ($, on) => {
+  const fits = `https://example.com/${'日'.repeat(225)}aaa`
+  const { clock } = stubLinks(on, [reply('m1', `[収まる](${fits}) と [長い](${fits}a) と https://example.com/short`)])
+  await $.command.run({ ...RUN, command: 'session-delta', args: 'links' })
+  await clock.settle()
+  expect(await shownHrefs($)).toEqual([fits, 'https://example.com/short'])
 })

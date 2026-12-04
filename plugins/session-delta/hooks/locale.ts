@@ -24,6 +24,7 @@ export type Messages = {
     badArgs: string
     openedLook: string
     openedOverview: string
+    openedLinks: string
     split: string
     original: string
   }
@@ -76,6 +77,13 @@ export type Messages = {
   tooLargeForSplit: string
   cannotExpand: string
   level: { changesOnly: string; around: (lines: number) => string; wholeFile: string }
+  linksTitle: string
+  linkCount: (count: number) => string
+  noLinks: string
+  linksDropped: (count: number) => string
+  olderLinks: string
+  newerLinks: string
+  linkSpan: (from: number, to: number, count: number) => string
 }
 
 export type NoteKey = keyof Messages['note']
@@ -85,10 +93,11 @@ const lines = (n: number) => (n === 1 ? '1 line' : `${n} lines`)
 export const MESSAGES: Record<Locale, Messages> = {
   ja: {
     command: {
-      description: '変更一覧を開く。on / off で会話の差分の左右表示を切り替え、colors で色の案を開く',
-      badArgs: '/session-delta の引数は on・off・colors のどれか（省略すると変更一覧を開く）',
+      description: '変更一覧を開く。links でリンク一覧を開き、on / off で会話の差分の左右表示を切り替え、colors で色の案を開く',
+      badArgs: '/session-delta の引数は links・on・off・colors のどれか（省略すると変更一覧を開く）',
       openedLook: '差分の色を開きました',
       openedOverview: '変更一覧を開きました',
+      openedLinks: 'リンク一覧を開きました',
       split: '差分を左右に並べて表示します',
       original: '差分を標準の表示に戻しました',
     },
@@ -142,13 +151,21 @@ export const MESSAGES: Record<Locale, Messages> = {
     tooLargeForSplit: '差分が大きいため標準表示',
     cannotExpand: '（これ以上は広げられません）',
     level: { changesOnly: '変更箇所のみ', around: n => `前後 +${n} 行`, wholeFile: 'ファイル全体' },
+    linksTitle: 'リンク',
+    linkCount: count => `リンク ${count} 件`,
+    noLinks: 'Claude の返答にリンクはまだありません',
+    linksDropped: count => `古い ${count} 件は保存できる量を超えたため外しました`,
+    olderLinks: '‹ 古い',
+    newerLinks: '新しい ›',
+    linkSpan: (from, to, count) => `${from}–${to} / ${count}`,
   },
   en: {
     command: {
-      description: 'Open the change list. on / off switches side-by-side diffs in the conversation, colors opens the color options',
-      badArgs: '/session-delta takes on, off or colors (no argument opens the change list)',
+      description: 'Open the change list. links opens the link list, on / off switches side-by-side diffs in the conversation, colors opens the color options',
+      badArgs: '/session-delta takes links, on, off or colors (no argument opens the change list)',
       openedLook: 'Opened the diff colors',
       openedOverview: 'Opened the change list',
+      openedLinks: 'Opened the link list',
       split: 'Showing diffs side by side',
       original: 'Back to the standard diff view',
     },
@@ -211,5 +228,13 @@ export const MESSAGES: Record<Locale, Messages> = {
     tooLargeForSplit: 'Diff too large, so the standard view is shown',
     cannotExpand: '(Cannot expand further)',
     level: { changesOnly: 'Changes only', around: n => `+${lines(n)} of context`, wholeFile: 'Whole file' },
+    linksTitle: 'Links',
+    linkCount: count => (count === 1 ? '1 link' : `${count} links`),
+    noLinks: 'No links in Claude’s replies yet',
+    linksDropped: count =>
+      count === 1 ? 'The oldest link was dropped to stay within the storage limit' : `The ${count} oldest links were dropped to stay within the storage limit`,
+    olderLinks: '‹ Older',
+    newerLinks: 'Newer ›',
+    linkSpan: (from, to, count) => `${from}–${to} of ${count}`,
   },
 }
