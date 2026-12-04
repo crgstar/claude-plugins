@@ -20,6 +20,14 @@ test('閉じ括弧は、URL の中に対になる開き括弧が無いときだ�
   expect(trimBare('https://example.com/a)')).toBe('https://example.com/a')
   expect(trimBare('https://example.com/a).')).toBe('https://example.com/a')
   expect(hrefs('(see https://example.com/x)')).toEqual(['https://example.com/x'])
+  expect(hrefs('{url: https://example.com/a}')).toEqual(['https://example.com/a'])
+  expect(hrefs(String.raw`\href{https://example.com/a}{名前}`)).toEqual(['https://example.com/a'])
+  expect(hrefs('{a: https://example.com/a},{b: 1}')).toEqual(['https://example.com/a'])
+})
+
+test('{ と } を含むもの（URI テンプレート）は、どの書き方でも拾わない', () => {
+  expect(hrefs('GET https://api.example.com/users/{id}/posts')).toEqual([])
+  expect(hrefs('[一覧](https://api.example.com/{owner}) と <https://example.com/{x}>')).toEqual([])
 })
 
 test('インラインコード・強調・<> で囲んだ URL は、囲みの記号を含めない', () => {
@@ -110,6 +118,14 @@ test('GitHub のリンクは、リポジトリ・PR と Issue の番号・コミ
   expect(gh('/o/r/actions/runs/99')).toBe('o/r › actions/runs/99')
 })
 
+test('tree と blob のブランチ名は、main などのよくある名前とコミットの SHA のときだけ省き、ほかは URL のとおりに残す', () => {
+  const gh = (path: string) => nameOf(`https://github.com${path}`)
+  expect(gh('/o/r/blob/0123abc/src/a.ts')).toBe('o/r › src/a.ts')
+  expect(gh('/o/r/blob/feature/x/src/a.ts')).toBe('o/r › feature/x/src/a.ts')
+  expect(gh('/o/r/tree/feature/x')).toBe('o/r › feature/x')
+  expect(gh('/o/r/tree/main')).toBe('o/r › main')
+})
+
 test('GitHub 以外は「ホスト › パスの最後の部分」で、エンコードを戻し、www. と資格情報を外し、# の後ろは残す', () => {
   expect(nameOf('https://ja.wikipedia.org/wiki/%E6%97%A5%E6%9C%AC%E8%AA%9E%E3%81%AE%E6%96%87%E6%B3%95')).toBe('ja.wikipedia.org › 日本語の文法')
   expect(nameOf('https://en.wikipedia.org/wiki/Fish_(food)')).toBe('en.wikipedia.org › Fish (food)')
@@ -145,6 +161,7 @@ test('戻った台帳は、形の違うものと描けないリンクを外し�
         { href: `https://example.com/${'a'.repeat(2100)}` },
         { href: 'javascript:alert(1)' },
         { href: 'https://example.com/a b' },
+        { href: 'https://example.com/{id}' },
         { href: 'https://example.com/b', label: 1 },
         'https://example.com/c',
       ],

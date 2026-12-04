@@ -12,12 +12,14 @@ export const LINKS_PAGE_SIZE = 20
 const DEST = String.raw`[^\s<>()\p{Cc}\p{Cf}]`
 const URL_CHAR = String.raw`[-A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%]`
 // 地の文の URL は ASCII の URL 用の文字だけにする。日本語の文は URL の直後に空白なしで続くため。
+// { と } も URL の続きとして読み、含むものは listable で外す。{ で止めると、{id} の手前で切れた URL を拾う。
+const BARE_CHAR = String.raw`[-A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%{}]`
 const LINK = new RegExp(
   [
     // 名前に [ を許すと、[![バッジ](画像)](リンク先) で外の [ から画像の URL までを 1 つのリンクと読み、名前が「![バッジ」になる
     String.raw`!?\[(?<label>[^\[\]\n]*)\]\(\s*<?(?<md>https?://${DEST}+(?:\(${DEST}*\)${DEST}*)*)>?(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)`,
     String.raw`<(?<auto>https?://[^\s<>\p{Cc}\p{Cf}]+)>`,
-    String.raw`(?<bare>https?://${URL_CHAR}+)`,
+    String.raw`(?<bare>https?://${BARE_CHAR}+)`,
   ].join('|'),
   'giu',
 )
@@ -38,9 +40,19 @@ export function encodedLength(href: string): number {
   return n
 }
 
+/** 対になる { の無い最初の } の手前で切る。\href{URL}{名前} の }{名前} を URL に含めない。 */
+function cutBrace(url: string): string {
+  let depth = 0
+  for (let i = 0; i < url.length; i++) {
+    if (url[i] === '{') depth++
+    else if (url[i] === '}' && depth-- === 0) return url.slice(0, i)
+  }
+  return url
+}
+
 /** 地の文の URL の末尾から、文の句読点と、対になる開き括弧の無い閉じ括弧を外す。 */
 export function trimBare(url: string): string {
-  let u = url.replace(TRAILING, '')
+  let u = cutBrace(url).replace(TRAILING, '')
   for (;;) {
     const last = u.at(-1)
     const open = last === ')' ? '(' : last === ']' ? '[' : null
@@ -70,6 +82,10 @@ const decode = (text: string) => {
   }
 }
 
+// tree と blob の次のブランチ名は / を含みうるので、URL からは終わりが決まらない。
+// 省くのは、/ を含まないと見てよい名前と SHA のときだけ。
+const WHOLE_REF = /^(?:main|master|develop|HEAD|[0-9a-f]{7,40})$/
+
 function githubName(segments: readonly string[]): string {
   const [owner, repo, kind, ...rest] = segments
   if (owner === undefined) return 'github.com'
@@ -78,8 +94,10 @@ function githubName(segments: readonly string[]): string {
   if (kind === undefined) return name
   if ((kind === 'pull' || kind === 'issues') && /^\d+$/.test(rest[0] ?? '')) return `${name} #${rest[0]}`
   if (kind === 'commit' && rest[0] !== undefined) return `${name} @ ${rest[0].slice(0, 7)}`
-  // tree と blob の次はブランチ名なので飛ばす
-  if ((kind === 'tree' || kind === 'blob') && rest.length > 1) return `${name} › ${rest.slice(1).join('/')}`
+  if (kind === 'tree' || kind === 'blob') {
+    if (rest.length > 1 && WHOLE_REF.test(rest[0]!)) return `${name} › ${rest.slice(1).join('/')}`
+    if (rest.length > 0) return `${name} › ${rest.join('/')}`
+  }
   return `${name} › ${[kind, ...rest].join('/')}`
 }
 
@@ -99,13 +117,17 @@ export function nameOf(href: string): string {
 /** 一覧に出す名前。[名前](URL) の名前があればそれ、無ければ URL の形から作る。 */
 export const linkName = (link: LinkEntry): string => link.label ?? nameOf(link.href)
 
+/** 一覧に載せてよい href か。{ と } を含むものは {id} のような URI テンプレートで、URL ではない。 */
+const listable = (href: string): boolean =>
+  HAS_HOST.test(href) && !/[\s{}\p{Cc}\p{Cf}]/u.test(href) && encodedLength(href) <= HREF_MAX
+
 /** http / https のリンクを出てきた順に返す。重複は除かず、同じリンクもそのたびに返す。 */
 export function extractLinks(text: string): LinkEntry[] {
   const found: LinkEntry[] = []
   for (const m of text.matchAll(LINK)) {
     const g = m.groups!
     const href = g.md ?? g.auto ?? trimBare(g.bare!)
-    if (encodedLength(href) > HREF_MAX || !HAS_HOST.test(href)) continue
+    if (!listable(href)) continue
     const label = g.md === undefined ? undefined : cleanLabel(g.label!, href)
     found.push(label === undefined ? { href } : { href, label })
   }
@@ -141,16 +163,12 @@ const isEntry = (v: unknown): v is LinkEntry => {
   if (typeof v !== 'object' || v === null) return false
   const { href, label } = v as { href?: unknown; label?: unknown }
   return (
-    typeof href === 'string' &&
-    HAS_HOST.test(href) &&
-    !/[\s\p{Cc}\p{Cf}]/u.test(href) &&
-    encodedLength(href) <= HREF_MAX &&
-    (label === undefined || typeof label === 'string')
+    typeof href === 'string' && listable(href) && (label === undefined || typeof label === 'string')
   )
 }
 
 /**
- * 会話の記録から戻った台帳は、記録を書き換えれば変えられるので、形と描けるリンクかを確かめ、合わないものは外す。
+ * 会話の記録から戻った台帳は、記録を書き換えれば変えられるので、形と、一覧に載せてよいリンクかを確かめ、合わないものは外す。
  * 描けないリンクが 1 つでもあるとペイン全体が描けない。すべて合えば、受け取った台帳をそのまま返す。
  */
 export function checkLedger(value: unknown): LinkLedger {
