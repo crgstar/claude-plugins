@@ -73,11 +73,12 @@ export function staleSessions(
 
 type Place = { root: string; session: string }
 
-async function placeOf($: Engine): Promise<Place | null> {
+/** データフォルダの下の kind のフォルダ。セッションごとのフォルダはこの下に作る。 */
+export async function placeOf($: Pick<CoreEngineInterface, 'process'>, kind: 'first-touches' | 'bash-edits' = 'first-touches'): Promise<Place | null> {
   const env = await $.process.hookEnv()
   const data = env.CLAUDE_PLUGIN_DATA ?? ''
   const session = env.CLAUDE_CODE_SESSION_ID ?? ''
-  return data.startsWith('/') && SESSION_ID.test(session) ? { root: `${data}/first-touches`, session } : null
+  return data.startsWith('/') && SESSION_ID.test(session) ? { root: `${data}/${kind}`, session } : null
 }
 
 export type Capture = { dir: string; path: string; toolUseId: string; state: TouchState; text?: string }
@@ -157,15 +158,19 @@ export async function loadRecords($: Engine): Promise<Map<string, Recorded>> {
 }
 
 export async function removeStale($: Engine, now: number): Promise<void> {
-  const place = await placeOf($)
-  if (place === null) return
-  const entries = await $.fs.list(place.root).catch(() => [])
-  const dirs: { name: string; mtimeMs: number }[] = []
-  for (const entry of entries) {
-    if (entry.kind !== 'dir') continue
-    const stat = await $.fs.stat(`${place.root}/${entry.name}`).catch(() => null)
-    if (stat !== null) dirs.push({ name: entry.name, mtimeMs: stat.mtimeMs })
+  for (const kind of ['first-touches', 'bash-edits'] as const) {
+    const place = await placeOf($, kind)
+    if (place === null) return
+    const entries = await $.fs.list(place.root).catch(() => [])
+    const dirs: { name: string; mtimeMs: number }[] = []
+    for (const entry of entries) {
+      if (entry.kind !== 'dir') continue
+      const stat = await $.fs.stat(`${place.root}/${entry.name}`).catch(() => null)
+      if (stat !== null) dirs.push({ name: entry.name, mtimeMs: stat.mtimeMs })
+    }
+    const stale = staleSessions(dirs, now, place.session)
+    // 片方を消せなくても、もう片方は消す。
+    if (stale.length > 0)
+      await $.process.run(['rm', '-rf', '--', ...stale.map(name => `${place.root}/${name}`)], { timeoutMs: 10_000 }).catch(() => undefined)
   }
-  const stale = staleSessions(dirs, now, place.session)
-  if (stale.length > 0) await $.process.run(['rm', '-rf', '--', ...stale.map(name => `${place.root}/${name}`)], { timeoutMs: 10_000 })
 }

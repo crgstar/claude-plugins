@@ -69,7 +69,7 @@ declare module 'claude-code' {
       earlierOpen: boolean
       /** 「ask」で次のメッセージに付ける path */
       asked: Shaped<string[]>
-      /** 空文字はいまの変更。それ以外は turns の id で、そのターンの Edit / Write。 */
+      /** 空文字はいまの変更。それ以外は turns の id で、そのターンの Edit / Write / Bash。 */
       turn: string
       loading: boolean
       /** 会話の記録と一緒に残す（lasts: 'transcript'）。 */

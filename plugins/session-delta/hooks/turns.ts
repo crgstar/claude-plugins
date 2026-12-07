@@ -1,7 +1,7 @@
 import type { OverviewHunk } from '../types'
 import { addedHunks, isHunk, newSpan, oldSpan } from './diff'
 
-type ToolUseLike = { tool: string; result?: unknown; isError?: true }
+type ToolUseLike = { tool_use_id?: string; tool: string; result?: unknown; isError?: true }
 type MessageLike = {
   role: 'user' | 'assistant'
   text: string
@@ -10,8 +10,12 @@ type MessageLike = {
   toolResults?: readonly unknown[]
 }
 
-export type TurnFile = { path: string; hunks: OverviewHunk[] }
-export type Turn = { id: string; preview: string; files: TurnFile[] }
+/** note は差分の本文を出せない理由か、ファイルを消したこと。 */
+export type TurnNote = 'binary' | 'tooLarge' | 'unavailable' | 'deleted'
+export type TurnFile = { path: string; hunks: OverviewHunk[]; note?: TurnNote }
+/** ターンの中の変更を起きた順に並べたもの。file は Edit / Write の結果、bash は Bash で変わったファイルを保存した呼び出しの tool_use_id。 */
+export type TurnPart = { file: TurnFile } | { bash: string }
+export type Turn = { id: string; preview: string; parts: TurnPart[] }
 
 const PREVIEW_CHARS = 30
 
@@ -28,8 +32,9 @@ function fileOfResult(result: unknown): TurnFile | null {
 /**
  * ターンの区切りは人が打ったメッセージ（ツールの結果を除く）。
  * id は区切りのメッセージの uuid で、読む範囲の先頭がずれても同じターンを指す。uuid が無いときだけ並びの位置を使う。
+ * bashIds は、Bash で変わったファイルを保存した呼び出しの tool_use_id。Bash の呼び出しはこれにあるものだけ載せる。
  */
-export function buildTurns(messages: readonly MessageLike[]): Turn[] {
+export function buildTurns(messages: readonly MessageLike[], bashIds: ReadonlySet<string> = new Set()): Turn[] {
   const starts = messages.flatMap((m, i) =>
     m.role === 'user' && (m.toolResults === undefined || m.toolResults.length === 0) && m.text !== '' ? [i] : [],
   )
@@ -37,20 +42,41 @@ export function buildTurns(messages: readonly MessageLike[]): Turn[] {
     const slice = messages.slice(start, starts[n + 1])
     const chars = [...slice[0]!.text.replace(/\s+/g, ' ').trim()]
     const preview = chars.length <= PREVIEW_CHARS ? chars.join('') : `${chars.slice(0, PREVIEW_CHARS - 1).join('')}…`
-    const byPath = new Map<string, TurnFile>()
+    const parts: TurnPart[] = []
     for (const m of slice) {
       if (m.role !== 'assistant') continue
       for (const use of m.toolUses ?? []) {
+        if (use.tool === 'Bash') {
+          if (use.tool_use_id !== undefined && bashIds.has(use.tool_use_id)) parts.push({ bash: use.tool_use_id })
+          continue
+        }
         if ((use.tool !== 'Edit' && use.tool !== 'Write') || use.isError === true) continue
         const file = fileOfResult(use.result)
-        if (file === null) continue
-        const seen = byPath.get(file.path)
-        byPath.set(file.path, seen === undefined ? file : { path: file.path, hunks: [...seen.hunks, ...file.hunks] })
+        if (file !== null) parts.push({ file })
       }
     }
-    return { id: slice[0]!.uuid ?? `#${n + 1}`, preview, files: [...byPath.values()] }
+    return { id: slice[0]!.uuid ?? `#${n + 1}`, preview, parts }
   })
-  return turns.filter(t => t.files.length > 0).reverse()
+  return turns.filter(t => t.parts.length > 0).reverse()
+}
+
+/**
+ * ターンの変更をファイルごとにまとめる。同じファイルのハンクは起きた順に続け、note は最後の変更のものにする。
+ * bashFiles に無い Bash の呼び出し（保存した差分が読めなかったもの）は飛ばす。
+ */
+export function turnFiles(parts: readonly TurnPart[], bashFiles: ReadonlyMap<string, readonly TurnFile[]>): TurnFile[] {
+  const byPath = new Map<string, TurnFile>()
+  for (const part of parts)
+    for (const file of 'file' in part ? [part.file] : (bashFiles.get(part.bash) ?? [])) {
+      const seen = byPath.get(file.path)
+      byPath.set(
+        file.path,
+        seen === undefined
+          ? file
+          : { path: file.path, hunks: [...seen.hunks, ...file.hunks], ...(file.note === undefined ? {} : { note: file.note }) },
+      )
+    }
+  return [...byPath.values()]
 }
 
 const ASK_MAX_LINES = 400

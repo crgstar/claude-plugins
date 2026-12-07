@@ -366,6 +366,8 @@ type OverviewStub = {
   /** 会話の記録を読むたびに待つ時間 */
   messagesDelayMs?: () => number
   untracked?: Record<string, string>
+  /** 会話の記録や git の外に置くファイル（絶対パス） */
+  disk?: Record<string, string>
   gitFails?: () => boolean
   /** true を返したコマンドは、Claude Code が断ったときと同じく reject する */
   refuses?: (argv: readonly string[]) => boolean
@@ -383,6 +385,7 @@ const stubOverview = (
     messages = OVERVIEW_MESSAGES,
     messagesDelayMs = () => 0,
     untracked = {},
+    disk = {},
     gitFails = () => false,
     refuses = () => false,
     language = 'Japanese',
@@ -407,6 +410,7 @@ const stubOverview = (
     return { value: names.map(name => ({ name, kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false })) }
   })
   for (const [rel, text] of Object.entries(untracked)) files.set(`/repo/${rel}`, text)
+  for (const [path, text] of Object.entries(disk)) files.set(path, text)
   on('fs.read', (_, e) => {
     const text = files.get(e.path)
     if (text === undefined) throw new Error(`ENOENT: ${e.path}`)
@@ -582,6 +586,32 @@ test('範囲でターンを選ぶと、そのターンで Edit / Write したフ
   await ui.unmount()
 })
 
+test('ターンで Bash が変えたファイルも保存した差分から出し、変えなかった Bash は飛ばし、消したファイルには削除と添える', async ($, on) => {
+  const bashUse = (id: string) => ({ tool_use_id: id, tool: 'Bash', input: { command: 'node fix.cjs' }, result: {} })
+  const { clock } = stubOverview(on, {
+    messages: [
+      ...OVERVIEW_MESSAGES,
+      { role: 'user', text: 'スクリプトで直して', toolUses: [], uuid: 'u3' },
+      { role: 'assistant', text: '', toolUses: [bashUse('b1'), editUse('f', '/repo/src/c.ts', ['-c1', '+c2']), bashUse('b2')] },
+    ],
+    folders: { '/data/bash-edits/s1': ['b1.json'] },
+    disk: {
+      '/data/bash-edits/s1/b1.json': JSON.stringify({
+        files: [
+          { path: '/repo/.local/d.md', hunks: [{ oldStart: 1, newStart: 1, lines: ['-d0', '+d1'] }] },
+          { path: '/repo/gone.md', hunks: [{ oldStart: 1, newStart: 0, lines: ['-g'] }], note: 'deleted' },
+        ],
+      }),
+    },
+  })
+  const ui = await openList($, clock)
+  await pickRange(ui, 't:u3')
+  await clock.settle()
+  expect((await fileKeys(ui)).sort()).toEqual(['file:/repo/.local/d.md', 'file:/repo/gone.md', 'file:/repo/src/c.ts'])
+  expect(await ui.find({ type: 'Text', text: /削除/ })).toBeDefined()
+  await ui.unmount()
+})
+
 test('最初はすべて折りたたみ、ファイルは 1 つずつ展開でき、上のボタンで「すべて展開」と「すべて折りたたむ」を切り替える', async ($, on) => {
   const { clock } = stubOverview(on)
   const ui = await openList($, clock)
@@ -702,6 +732,169 @@ test('Edit と Write の直前に、触る前の中身をファイルごとに 1
   expect([json('/w/new.ts').path, json('/w/new.ts').state]).toEqual(['/w/new.ts', 'absent'])
   expect(recorded('/w/new.ts', 'txt')).toBeUndefined()
   expect(recorded('/w/missing.ts', 'json')).toBeUndefined()
+})
+
+const BASH_DIR = '/data/bash-edits/s1'
+
+test('Read したファイルや、コマンドに絶対パスが出てくるファイルを Bash が変えたら、その呼び出しの差分を保存する', async ($, on) => {
+  const disk = new Map([['/w/a.md', 'a0\n']])
+  const mtimes = new Map([['/w/a.md', 1]])
+  const put = (path: string, text: string) => {
+    disk.set(path, text)
+    mtimes.set(path, (mtimes.get(path) ?? 0) + 1)
+  }
+  on('process.hookEnv', () => ({ value: PLUGIN_ENV }))
+  on('env.get', () => ({ value: '/home/u' }))
+  on('fs.exists', (_, e) => ({ value: disk.has(e.path) }))
+  on('fs.stat', (_, e) => {
+    if (!disk.has(e.path)) throw new Error(`ENOENT: ${e.path}`)
+    return { value: { kind: 'file', size: disk.get(e.path)!.length, mtimeMs: mtimes.get(e.path) ?? 0, isLink: false } }
+  })
+  on('fs.read', (_, e) => ({ value: disk.get(e.path)! }))
+  on('fs.write', (_, e) => {
+    disk.set(e.path, e.text)
+    return { value: undefined }
+  })
+  on('process.run', (_, e) => {
+    const after = disk.get(e.argv.at(-1)!)!
+    return { value: { ...PLAIN_RUN.value, exitCode: 1, stdout: `--- before\n+++ after\n@@ -1 +1 @@\n-${e.init!.stdin!.trim()}\n+${after.trim()}\n` } }
+  })
+  on('tool.call', (_, e, next) => {
+    if (e.tool !== 'Bash') return { result: {} as never }
+    if (e.command.startsWith('rm')) return { deny: 'no' }
+    return next(e)
+  })
+  on('tool.check', () => ({ decision: 'allow' }))
+  on('tool.run', (_, e) => {
+    if (e.tool !== 'Bash') return { result: {} as never }
+    if (e.command.startsWith('node')) put('/w/a.md', 'a1\n')
+    if (e.command.startsWith('printf')) put(e.command.slice(e.command.indexOf('> ') + 2), 'n1\nn2\n')
+    return { result: { stdout: '', stderr: '', interrupted: false } as never }
+  })
+  const saved = () =>
+    [...disk.entries()].filter(([path]) => path.startsWith(`${BASH_DIR}/`)).map(([, text]) => (JSON.parse(text) as { files: unknown[] }).files)
+  await $.tool.call({ tool: 'Read', file_path: '/w/a.md' })
+  await $.tool.call({ tool: 'Bash', command: 'node "$D/fix.cjs"' })
+  expect(saved()).toEqual([[{ path: '/w/a.md', hunks: [{ oldStart: 1, newStart: 1, lines: ['-a0', '+a1'] }] }]])
+  await $.tool.call({ tool: 'Bash', command: 'printf "n1\\nn2\\n" > /w/new.md' })
+  expect(saved()[1]).toEqual([{ path: '/w/new.md', hunks: [{ oldStart: 0, newStart: 1, lines: ['+n1', '+n2'] }] }])
+  await $.tool.call({ tool: 'Bash', command: 'true' })
+  await $.tool.call({ tool: 'Bash', command: 'rm /w/a.md' })
+  await $.tool.call({ tool: 'Bash', command: 'printf "s\\n" > /w/sub.md', agentId: 'agent-1' })
+  await $.tool.call({ tool: 'Bash', command: 'printf "b\\n" > /w/bg.md', run_in_background: true })
+  expect([disk.has('/w/sub.md'), disk.has('/w/bg.md')]).toEqual([true, true])
+  expect(saved()).toHaveLength(2)
+})
+
+test('Bash の確認を待つ間にほかで変わった分は、そのコマンドの変更に数えない', async ($, on) => {
+  const disk = new Map([['/w/a.md', 'a0\n']])
+  const mtimes = new Map([['/w/a.md', 1]])
+  const put = (path: string, text: string) => {
+    disk.set(path, text)
+    mtimes.set(path, mtimes.get(path)! + 1)
+  }
+  on('process.hookEnv', () => ({ value: PLUGIN_ENV }))
+  on('env.get', () => ({ value: '/home/u' }))
+  on('fs.stat', (_, e) => ({ value: { kind: 'file', size: disk.get(e.path)!.length, mtimeMs: mtimes.get(e.path)!, isLink: false } }))
+  on('fs.read', (_, e) => ({ value: disk.get(e.path)! }))
+  on('fs.write', (_, e) => {
+    disk.set(e.path, e.text)
+    return { value: undefined }
+  })
+  on('process.run', (_, e) => ({
+    value: { ...PLAIN_RUN.value, exitCode: 1, stdout: `@@ -1 +1 @@\n-${e.init!.stdin!.trim()}\n+${disk.get('/w/a.md')!.trim()}\n` },
+  }))
+  on('tool.call', (_, e, next) => (e.tool === 'Bash' ? next(e) : { result: {} as never }))
+  on('tool.check', (_, e) => {
+    if (e.tool === 'Bash') put('/w/a.md', 'other\n')
+    return { decision: 'allow' }
+  })
+  on('tool.run', (_, e) => {
+    if (e.tool === 'Bash') put('/w/a.md', 'a1\n')
+    return { result: {} as never }
+  })
+  await $.tool.call({ tool: 'Read', file_path: '/w/a.md' })
+  await $.tool.call({ tool: 'Bash', command: 'node fix.cjs' })
+  const saved = [...disk].filter(([p]) => p.startsWith(`${BASH_DIR}/`)).map(([, t]) => JSON.parse(t) as { files: unknown[] })
+  expect(saved.map(s => s.files)).toEqual([[{ path: '/w/a.md', hunks: [{ oldStart: 1, newStart: 1, lines: ['-other', '+a1'] }] }]])
+})
+
+test('Bash が例外で終わっても、呼び出しの結果は mod が無いときと同じにし、変わったファイルの差分は保存する', async ($, on) => {
+  const disk = new Map([['/w/a.md', 'a0\n']])
+  const mtimes = new Map([['/w/a.md', 1]])
+  on('process.hookEnv', () => ({ value: PLUGIN_ENV }))
+  on('env.get', () => ({ value: '/home/u' }))
+  on('fs.stat', (_, e) => ({ value: { kind: 'file', size: disk.get(e.path)!.length, mtimeMs: mtimes.get(e.path)!, isLink: false } }))
+  on('fs.read', (_, e) => ({ value: disk.get(e.path)! }))
+  on('fs.write', (_, e) => {
+    disk.set(e.path, e.text)
+    return { value: undefined }
+  })
+  on('process.run', () => ({ value: { ...PLAIN_RUN.value, exitCode: 1, stdout: '@@ -1 +1 @@\n-a0\n+a1\n' } }))
+  on('tool.call', (_, e, next) => (e.tool === 'Bash' || e.tool === 'Grep' ? next(e) : { result: {} as never }))
+  on('tool.check', () => ({ decision: 'allow' }))
+  on('tool.run', (_, e) => {
+    if (e.tool === 'Grep') throw new Error('boom')
+    if (e.tool !== 'Bash') return { result: {} as never }
+    disk.set('/w/a.md', 'a1\n')
+    mtimes.set('/w/a.md', mtimes.get('/w/a.md')! + 1)
+    throw new Error('boom')
+  })
+  const settle = (p: Promise<unknown>) => p.then(value => ({ value }), (error: unknown) => ({ error: String(error) }))
+  // mod の tool.run の hook は Bash にしか掛からないので、Grep の結果を mod が無いときの結果とする。
+  const bare = await settle($.tool.call({ tool: 'Grep', pattern: 'x' }))
+  await $.tool.call({ tool: 'Read', file_path: '/w/a.md' })
+  const watched = await settle($.tool.call({ tool: 'Bash', command: 'node fix.cjs' }))
+  const passed = await settle($.tool.call({ tool: 'Bash', command: 'node fix.cjs', agentId: 'agent-1' }))
+  expect([watched, passed]).toEqual([bare, bare])
+  const saved = [...disk].filter(([p]) => p.startsWith(`${BASH_DIR}/`)).map(([, t]) => JSON.parse(t) as { files: unknown[] })
+  expect(saved.map(s => s.files)).toEqual([[{ path: '/w/a.md', hunks: [{ oldStart: 1, newStart: 1, lines: ['-a0', '+a1'] }] }]])
+})
+
+test('同じフォルダに覚えたファイルが多ければ、Bash の前後はフォルダの一覧で調べ、変わったファイルだけ読む', async ($, on) => {
+  const names = ['1.md', '2.md', '3.md', '4.md']
+  const disk = new Map(names.map(n => [`/w/${n}`, `${n}\n`]))
+  const mtimes = new Map(names.map(n => [`/w/${n}`, 1]))
+  let statsInBash = 0
+  const readsInBash: string[] = []
+  let inBash = false
+  on('process.hookEnv', () => ({ value: PLUGIN_ENV }))
+  on('env.get', () => ({ value: '/home/u' }))
+  on('fs.stat', (_, e) => {
+    if (inBash) statsInBash++
+    if (!disk.has(e.path)) throw new Error(`ENOENT: ${e.path}`)
+    return { value: { kind: 'file', size: disk.get(e.path)!.length, mtimeMs: mtimes.get(e.path)!, isLink: false } }
+  })
+  on('fs.list', (_, e) => ({
+    value: [...disk.keys()]
+      .filter(p => p.startsWith(`${e.path}/`))
+      .map(p => ({ name: p.slice(e.path.length + 1), kind: 'file' as const, size: disk.get(p)!.length, mtimeMs: mtimes.get(p)!, isLink: false })),
+  }))
+  on('fs.read', (_, e) => {
+    if (inBash) readsInBash.push(e.path)
+    return { value: disk.get(e.path)! }
+  })
+  on('fs.write', (_, e) => {
+    disk.set(e.path, e.text)
+    return { value: undefined }
+  })
+  on('process.run', () => ({ value: { ...PLAIN_RUN.value, exitCode: 1, stdout: '@@ -1 +1 @@\n-3.md\n+changed\n' } }))
+  on('tool.call', (_, e, next) => (e.tool === 'Bash' ? next(e) : { result: {} as never }))
+  on('tool.check', () => ({ decision: 'allow' }))
+  on('tool.run', (_, e) => {
+    if (e.tool === 'Bash') {
+      disk.set('/w/3.md', 'changed\n')
+      mtimes.set('/w/3.md', 2)
+    }
+    return { result: {} as never }
+  })
+  for (const n of names) await $.tool.call({ tool: 'Read', file_path: `/w/${n}` })
+  inBash = true
+  await $.tool.call({ tool: 'Bash', command: 'node fix.cjs' })
+  expect(statsInBash).toBe(0)
+  expect(readsInBash).toEqual(['/w/3.md'])
+  const saved = [...disk].filter(([p]) => p.startsWith(`${BASH_DIR}/`)).map(([, t]) => JSON.parse(t) as { files: { path: string }[] })
+  expect(saved.map(s => s.files.map(f => f.path))).toEqual([['/w/3.md']])
 })
 
 test('セッションの開始時に、保存期間を過ぎたほかのセッションの記録だけを消す', async ($, on) => {

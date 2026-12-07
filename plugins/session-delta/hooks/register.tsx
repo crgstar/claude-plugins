@@ -11,6 +11,7 @@ import { autoDelay, nextPace, type Pace } from './pace'
 import { askText } from './turns'
 import { hunkGaps, pairRows, toUnifiedRows, type UnifiedRow } from './pane'
 import { captureBefore, dropCapture, removeStale, saveCapture, writtenPath } from './touches'
+import { KnownFiles, normalizePath, remember, saveBashEdit, watchAfter, watchBefore } from './watch'
 const MODE_KEY = 'mode'
 const STYLE_KEY = 'style'
 const LAYOUT_KEY = 'paneLayout'
@@ -46,6 +47,7 @@ type LocaleEngine = Pick<CoreEngineInterface, 'settings' | 'env'>
 type LinksEngine = Pick<CoreEngineInterface, 'session' | 'state' | 'clock'>
 
 const quiet = <T,>(read: () => Promise<T>) => Promise.resolve().then(read).catch(() => undefined)
+const refused = (outcome: { deny?: unknown }) => typeof outcome.deny === 'string'
 
 async function readLocale($: LocaleEngine): Promise<Locale> {
   const [settings, lcAll, lcMessages, lang] = await Promise.all([
@@ -70,6 +72,10 @@ let readyAt = 0
 // loadedEdits が edits より小さければ、一覧の差分は編集の前のものかもしれない（読み直しが終わっていないか、git が使えず前の一覧が残っている）。
 let edits = 0
 let loadedEdits = 0
+
+// Bash の変更は会話の記録に残らないので、触ったファイルの中身を覚えておき、Bash の実行の前後で比べて自分で取る。register が空にする。
+const known = new KnownFiles()
+let homeRead: Promise<string> | null = null
 
 const wantedPaths = async ($: OverviewEngine) => new Set([...(await read($, expanded)), ...(await read($, asked))])
 
@@ -454,6 +460,8 @@ function hunksTree(el: El, path: string, hunks: readonly Hunk[], gaps: readonly 
 
 export const register: Register = on => {
   localeRead = null
+  known.clear()
+  homeRead = null
   linksCursor = undefined
   linksSync = null
   linksAgain = false
@@ -860,6 +868,14 @@ export const register: Register = on => {
       const path = writtenPath(result, capture.path)
       await (path === null ? Promise.resolve(dropCapture(capture)) : saveCapture($, capture, path)).catch(() => undefined)
     }
+    // ターンに載るのはメインの会話の呼び出しだけなので、サブエージェントの Read で覚えたファイルに押し出させない。
+    const touched =
+      e.agentId !== undefined ? null
+      : e.tool === 'Read' ? (refused(result) || result.isError === true ? null : e.file_path)
+      : e.tool === 'Edit' || e.tool === 'Write' ? writtenPath(result, e.file_path)
+      : null
+    // コマンドから拾うパスと同じ綴りで覚える。綴りが違うと、Bash の 1 回の変更が 2 つのファイルとして出るため。
+    if (touched !== null) await remember($, known, normalizePath(touched) ?? touched).catch(() => undefined)
     if (!['Edit', 'Write', 'NotebookEdit', 'Bash'].includes(e.tool)) return result
     edits += 1
     // 枠が開いていなくても、ask があれば読み直しを予約する。送信時の読み直しが ASK_WAIT_MS で終わらないと、前の差分を添えることになるため。
@@ -871,6 +887,24 @@ export const register: Register = on => {
       })
     }
     return result
+  }).catch(($, e, next) => next(e))
+
+  // 許可が下りて実行する直前から見る。確認ダイアログを待つ間にほかで変わった分を、コマンドの変更に数えないため。拒否された呼び出しでは発火しない。
+  // ターンに載るのはメインの会話の呼び出しだけなので、サブエージェントのコマンドは見ない。run_in_background のコマンドは、戻ったあとに書き込むので見ない。
+  on('tool.run', { tool: 'Bash' }, async ($, e, next) => {
+    if (e.tool !== 'Bash' || e.agentId !== undefined || e.run_in_background === true) return next(e)
+    const home = await (homeRead ??= $.env.get('HOME').then(h => h ?? '', () => ''))
+    // 読めなかった HOME を覚えると、セッションの終わりまで ~/ のパスを正しく拾えないので、次のコマンドで読み直す。
+    if (home === '') homeRead = null
+    const befores = await watchBefore($, known, e.command, home).catch(() => null)
+    if (befores === null) return next(e)
+    try {
+      return await next(e)
+    } finally {
+      // 失敗や中断で終わったコマンドもファイルを変えうるので、どう終わっても比べる。
+      const files = await watchAfter($, known, befores).catch(() => [])
+      await saveBashEdit($, e.tool_use_id, files).catch(() => undefined)
+    }
   }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {

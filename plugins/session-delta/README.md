@@ -15,7 +15,7 @@ Shows what Claude changed in your session, in two places. It also lists the link
 
 - **This session**: uncommitted changes in the git repository, and files Claude edited outside it, compared with their content just before Claude first edited them. Changed files last modified before the session started are folded into a separate row.
 - **Whole branch**: changes since the branch left the default branch.
-- **One turn**: the Edit and Write changes made for one of your messages, for the 63 most recent turns.
+- **One turn**: the Edit, Write and Bash changes made for one of your messages, for the 63 most recent turns. A Bash change is shown for a file Claude read, edited or wrote with Read, Edit or Write in this session, or one the command names by an absolute path (including one starting with `~/`), when the file changed across the command.
 
 Press **ask** on a file to attach its diff to your next prompt. Test and generated files carry a badge, by the same rules as the built-in `/diff`.
 
@@ -50,7 +50,9 @@ claude plugin install session-delta@crgstar
 ## Notes
 
 - To compare files outside git, the mod saves a copy of each file just before Claude first edits it in a session, under the plugin's data folder (`~/.claude/plugins/data/session-delta-crgstar/first-touches/`). Files over 1 MB are not copied. A session's copies are removed when a later session starts, once 30 days have passed since they were last updated.
-- Files changed outside git by anything other than Edit and Write, such as a Bash command, are not listed. Inside a repository, git shows every change.
+- "This session" does not list files changed outside git by anything other than Edit and Write, such as a Bash command. Inside a repository, git shows every change.
+- To show Bash changes in a turn, the mod keeps in memory the content of the files Claude read, edited or wrote with Read, Edit and Write, and compares them before and after each Bash command. Files over 1 MB are not kept. The number of files kept is limited too, and the ones touched least recently are dropped first. The diffs of files a Bash command changed are saved under the data folder (`~/.claude/plugins/data/session-delta-crgstar/bash-edits/`) and removed after 30 days, like the copies above.
+- Some Bash changes are not shown in a turn: changes to a file the mod does not keep and the command does not name, changes made by a command run with `run_in_background` or by a subagent, and, after the plugin is reloaded or the session is resumed, changes to a file Claude has not touched again since. Files a subagent reads are not kept.
 - A file outside git that Claude edited before the plugin was loaded in that session shows "diff unavailable", since there is no copy of its earlier content.
 - Claude Code does not let plugins run commands that name its settings files, so changes to those files show "diff unavailable".
 - Diffs too large to draw are left to the standard view.

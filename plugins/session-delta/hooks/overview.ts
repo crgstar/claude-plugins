@@ -18,7 +18,8 @@ import {
   type NumstatEntry,
 } from './sources'
 import { loadRecords, planBase } from './touches'
-import { buildTurns } from './turns'
+import { buildTurns, turnFiles } from './turns'
+import { listBashEdits, readBashEdit } from './watch'
 
 type Engine = Pick<CoreEngineInterface, 'session' | 'process' | 'fs' | 'settings' | 'env' | 'clock'>
 
@@ -268,12 +269,13 @@ export async function loadOverview(
   want: ReadonlySet<string>,
   m: Messages,
 ): Promise<{ overview: Overview; gitMs: number; turnGone?: true }> {
-  const [ranged, cwd, settings, homeVar] = await Promise.all([
+  const [ranged, cwd, settings, homeVar, bashIds] = await Promise.all([
     // uuid は last か after を付けたときだけ行に付く。ターンの id に uuid を使うので last を付ける。
     $.session.messages({ last: 4096 }),
     $.session.root(),
     $.settings.read(),
     $.env.get('HOME'),
+    listBashEdits($).catch(() => new Set<string>()),
   ])
   const messages = Array.isArray(ranged) ? ranged : await $.session.messages()
   const home = homeVar ?? ''
@@ -281,13 +283,17 @@ export async function loadOverview(
   const extraRoots = (Array.isArray(listed) ? listed : [])
     .filter((d): d is string => typeof d === 'string')
     .map(d => expandHome(d, home))
-  const turns = buildTurns(messages)
+  const turns = buildTurns(messages, bashIds)
   const turnList = turns.map(t => ({ id: t.id, preview: t.preview }))
 
   if (turn !== '') {
     const picked = turns.find(t => t.id === turn)
     if (picked === undefined) return { overview: { groups: [], turns: turnList }, gitMs: 0, turnGone: true }
-    const files = picked.files.map(f => fileOf(f.path, f.hunks, f.hunks.length === 0 ? m.note.emptyFile : undefined))
+    const ids = picked.parts.flatMap(p => ('bash' in p ? [p.bash] : []))
+    const bashFiles = new Map(await Promise.all(ids.map(async id => [id, await readBashEdit($, id).catch(() => [])] as const)))
+    const files = turnFiles(picked.parts, bashFiles).map(f =>
+      fileOf(f.path, f.hunks, f.note !== undefined ? m.note[f.note] : f.hunks.length === 0 ? m.note.emptyFile : undefined),
+    )
     return { overview: { groups: groupByPlace(files, await placesOf($, files, [cwd, ...extraRoots], home, m), m), turns: turnList }, gitMs: 0 }
   }
 
