@@ -1,4 +1,5 @@
 import type { DiffStyle } from '../types'
+import { graphemeList, graphemes, lineChanges, type Range } from './intraline'
 
 export type StyleSpec = {
   id: DiffStyle
@@ -41,94 +42,117 @@ export const STYLES: readonly StyleSpec[] = [
   { id: 'theme', line: { del: 'diffRemovedDimmed', add: 'diffAddedDimmed' }, marker: false },
 ]
 
-export const DEFAULT_STYLE: DiffStyle = 'soft'
+export const DEFAULT_STYLE: DiffStyle = 'word'
 
 export const isStyle = (v: unknown): v is DiffStyle => STYLES.some(s => s.id === v)
 
-export const styleSpec = (id: DiffStyle): StyleSpec => STYLES.find(s => s.id === id) ?? STYLES[0]!
+export const styleSpec = (id: DiffStyle): StyleSpec =>
+  STYLES.find(s => s.id === id) ?? STYLES.find(s => s.id === DEFAULT_STYLE)!
 
-export type Span = { text: string; changed: boolean }
+/** plain は構文の色を付けずに描く部分。 */
+export type Span = { text: string; changed: boolean; plain?: true }
 
-const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-const PRINTABLE_ASCII = /^[\x20-\x7e]*$/
+export type Syntax = { comment: '//' | '#' | '--' | null }
 
-const isBoundary = (s: string): ((at: number) => boolean) => {
-  if (PRINTABLE_ASCII.test(s)) return () => true
-  const segments = graphemes.segment(s)
-  return i => i >= s.length || segments.containing(i)!.index === i
+const SLASH = 'js jsx mjs cjs ts tsx mts cts go rs c h cc cpp cxx hpp hh m mm java kt kts swift cs scala dart php groovy gradle proto zig jsonc json5 scss less sol vue svelte'
+const HASH = 'py pyi sh bash zsh fish rb pl pm r yaml yml toml nix conf ex exs tf hcl ps1 jl cmake mk dockerfile makefile gemfile rakefile zshrc bashrc profile'
+const DASH = 'sql lua hs'
+const PROSE = new Set(['md', 'markdown', 'mdx', 'txt', 'rst', 'adoc', 'org', 'tex'])
+const SYNTAXES = new Map<string, Syntax>([
+  ...SLASH.split(' ').map(x => [x, { comment: '//' }] as const),
+  ...HASH.split(' ').map(x => [x, { comment: '#' }] as const),
+  ...DASH.split(' ').map(x => [x, { comment: '--' }] as const),
+])
+
+/**
+ * ファイルの拡張子から、文字列と行コメントの書き方を返す。文章のファイル（PROSE）は null。
+ * 行コメントの書き方を知らない種類は comment が null になり、文字列だけを扱う。
+ */
+export function syntaxOf(path: string): Syntax | null {
+  const name = path.slice(path.lastIndexOf('/') + 1).toLowerCase().replace(/^\./, '')
+  const dot = name.lastIndexOf('.')
+  const key = dot > 0 ? name.slice(dot + 1) : name
+  if (PROSE.has(key)) return null
+  return SYNTAXES.get(key) ?? { comment: null }
 }
 
-const isWord = (c: string | undefined) => c !== undefined && /[\w$]/.test(c)
+const startsComment = (gs: readonly string[], k: number, comment: Syntax['comment']) =>
+  comment === '//'
+    ? gs[k] === '/' && gs[k + 1] === '/'
+    : comment === '--'
+      ? gs[k] === '-' && gs[k + 1] === '-'
+      : comment === '#' && gs[k] === '#' && (k === 0 || /^\s$/.test(gs[k - 1]!))
 
-/** `prefix` の終わりが文字列の中なら開きの引用符の位置と種類、`//` のコメントの中ならその位置。どちらでもなければ null。 */
-export function openContext(prefix: string): { at: number; quote: string | null } | null {
-  let quote: string | null = null
-  let at = -1
-  for (let i = 0; i < prefix.length; i++) {
-    const c = prefix[i]!
-    if (quote !== null) {
-      if (c === '\\') i++
-      else if (c === quote) quote = null
-      continue
+/** 行の中の文字列（' " `）と行コメントの範囲。閉じていない文字列とコメントは行末まで。 */
+export function literalRegions(text: string, syntax: Syntax): Range[] {
+  const gs = graphemeList(text)
+  const out: Range[] = []
+  let open: { from: number; quote: string } | null = null
+  let at = 0
+  for (let k = 0; k < gs.length; k++) {
+    const g = gs[k]!
+    if (open !== null) {
+      if (g === '\\' && k + 1 < gs.length) {
+        at += g.length + gs[k + 1]!.length
+        k++
+        continue
+      }
+      if (g === open.quote) {
+        out.push({ from: open.from, to: at + g.length })
+        open = null
+      }
+    } else if (g === '"' || g === "'" || g === '`') open = { from: at, quote: g }
+    else if (startsComment(gs, k, syntax.comment)) {
+      out.push({ from: at, to: text.length })
+      return out
     }
-    if (c === '"' || c === "'" || c === '`') {
-      quote = c
-      at = i
-    } else if (c === '/' && prefix[i + 1] === '/') return { at: i, quote: null }
+    at += g.length
   }
-  return quote === null ? null : { at, quote }
-}
-
-function closingAt(suffix: string, quote: string): number {
-  for (let i = 0; i < suffix.length; i++) {
-    if (suffix[i] === '\\') i++
-    else if (suffix[i] === quote) return i
-  }
-  return -1
+  if (open !== null) out.push({ from: open.from, to: text.length })
+  return out
 }
 
 /**
- * 2 つの行に共通する先頭と末尾を除いた残りを、変わった部分とする。
- * 変わった部分は別の Code 要素になり、構文の色が部分ごとに独立して付くので、語・文字列・`//` のコメントの途中で切ると色がずれる。
- * そのため境界をこれらの切れ目まで広げる。
+ * 変わった部分で行を切った部分の並び。部分は別の Code 要素になり、構文の色が部分ごとに独立して付く。
+ * そのため文字列やコメントの途中で切ると、後ろの部分の色がずれる。途中で切る文字列とコメントは、構文の色を付けずに描く。
  */
-export function wordSpans(before: string, after: string): { before: Span[]; after: Span[] } {
-  let head = 0
-  while (head < before.length && head < after.length && before[head] === after[head]) head++
-  let tail = 0
-  while (
-    tail < before.length - head &&
-    tail < after.length - head &&
-    before[before.length - 1 - tail] === after[after.length - 1 - tail]
-  )
-    tail++
-  // 一致が書記素の途中（サロゲートペア・ZWJ・結合文字の前）で終わると、変わった部分が結合文字だけになって 0 列と数えられ、見えなくなる。
-  // そのため両方の行の書記素の切れ目まで戻す。語・文字列の切れ目まで広げたあとの境界も書記素の途中に来うるので、もう一度戻す。
-  const [beforeAt, afterAt] = [isBoundary(before), isBoundary(after)]
-  const snap = () => {
-    while (head > 0 && !(beforeAt(head) && afterAt(head))) head--
-    while (tail > 0 && !(beforeAt(before.length - tail) && afterAt(after.length - tail))) tail--
+function toSpans(text: string, changed: readonly Range[], syntax: Syntax | null): Span[] {
+  const cuts = changed.flatMap(r => [r.from, r.to])
+  const plain = (syntax === null ? [] : literalRegions(text, syntax)).filter(r => cuts.some(c => c > r.from && c < r.to))
+  const points = [...new Set([0, text.length, ...cuts, ...plain.flatMap(r => [r.from, r.to])])].sort((x, y) => x - y)
+  const spans: Span[] = []
+  for (let k = 0; k + 1 < points.length; k++) {
+    const [from, to] = [points[k]!, points[k + 1]!]
+    if (to <= from) continue
+    const isChanged = changed.some(r => r.from <= from && to <= r.to)
+    const isPlain = plain.some(r => r.from <= from && to <= r.to)
+    const last = spans[spans.length - 1]
+    if (last !== undefined && last.changed === isChanged && (last.plain ?? false) === isPlain) last.text += text.slice(from, to)
+    else spans.push({ text: text.slice(from, to), changed: isChanged, ...(isPlain ? { plain: true as const } : {}) })
   }
-  snap()
-  if (isWord(before[head]) || isWord(after[head])) while (head > 0 && isWord(before[head - 1])) head--
-  if (isWord(before[before.length - tail - 1]) || isWord(after[after.length - tail - 1]))
-    while (tail > 0 && isWord(before[before.length - tail])) tail--
-  const open = openContext(before.slice(0, head))
-  if (open !== null) {
-    head = open.at
-    const suffix = before.slice(before.length - tail)
-    const close = open.quote === null ? -1 : closingAt(suffix, open.quote)
-    tail = close < 0 ? 0 : suffix.length - close - 1
-  }
-  snap()
-  const split = (s: string): Span[] =>
-    [
-      { text: s.slice(0, head), changed: false },
-      { text: s.slice(head, s.length - tail), changed: true },
-      { text: s.slice(s.length - tail), changed: false },
-    ].filter(span => span.text !== '')
-  return { before: split(before), after: split(after) }
+  return spans
 }
+
+const spanCache = new Map<string, { before: Span[]; after: Span[] }>()
+const SPAN_CACHE_SIZE = 2000
+
+/**
+ * 削除と追加が対になる 2 つの行を、変わった部分とそれ以外の部分に分ける。
+ * 見積もりと描画が同じ行の組を分けるので、結果を行の組ごとにキャッシュする。
+ */
+export function wordSpans(before: string, after: string, path = ''): { before: Span[]; after: Span[] } {
+  const key = `${path}\0${before}\0${after}`
+  const hit = spanCache.get(key)
+  if (hit !== undefined) return hit
+  const changes = lineChanges(before, after)
+  const syntax = syntaxOf(path)
+  const result = { before: toSpans(before, changes.before, syntax), after: toSpans(after, changes.after, syntax) }
+  if (spanCache.size >= SPAN_CACHE_SIZE) spanCache.clear()
+  spanCache.set(key, result)
+  return result
+}
+
+const PRINTABLE_ASCII = /^[\x20-\x7e]*$/
 
 // 書記素の全文字が結合文字・書式文字・制御文字のときだけ 0 列。先頭の文字だけで判定すると、後ろの文字と 1 つの書記素になる前置きの書式文字（U+0600 等）を含む書記素全体が 0 列になる。
 const ZERO_WIDTH = /^[\p{Mn}\p{Me}\p{Cf}\p{Cc}]+$/u

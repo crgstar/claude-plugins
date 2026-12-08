@@ -141,12 +141,33 @@ test('CRLF のファイルで前後を広げても、足した文脈の行に \\
   expect(hunks.map(h => h.lines)).toEqual([[' a', '-b', '+B', ' c', '-d', '+D', ' e']])
 })
 
-test('変わった部分ごとに塗る色の案では、削除と追加が対になる行にだけ、1 列表示の 2 行分のノードを見積もる', () => {
+test('変わった部分ごとに塗る色の案では、対になる行にだけ、分けた部分の数に応じたノードを見積もる', () => {
   const pair = toRows([{ oldStart: 1, newStart: 1, lines: ['-x = a;', '+x = b;'] }])
+  const twoPlaces = toRows([{ oldStart: 1, newStart: 1, lines: ['-x = foo(a, b);', '+x = bar(a, c);'] }])
   const added = toRows([{ oldStart: 0, newStart: 1, lines: ['+y'] }])
+  const unlike = toRows([{ oldStart: 1, newStart: 1, lines: ['-return x', '+if (y) {'] }])
   const base = treeCost([], '/a.ts').nodes
   expect(treeCost(pair, '/a.ts', { word: true }).nodes - base).toBeGreaterThanOrEqual(24)
+  expect(treeCost(twoPlaces, '/a.ts', { word: true }).nodes).toBeGreaterThan(treeCost(pair, '/a.ts', { word: true }).nodes)
   expect(treeCost(added, '/a.ts', { word: true })).toEqual(treeCost(added, '/a.ts'))
+  expect(treeCost(unlike, '/a.ts', { word: true })).toEqual(treeCost(unlike, '/a.ts'))
+})
+
+test('削除と追加の間に行を足しても、似ている行どうしを同じ行に並べ、似ていない行は対にしない', () => {
+  const rows = toRows([
+    {
+      oldStart: 1,
+      newStart: 1,
+      lines: ['-const name = user.name', '-const age = user.age', '+const name = user.fullName', '+const email = user.email', '+const age = user.age ?? 0'],
+    },
+  ])
+  expect(rows.map(r => (r.type === 'line' ? [r.left?.n ?? null, r.right?.n ?? null, r.paired] : r.type))).toEqual([
+    [1, 1, true],
+    [null, 2, false],
+    [2, 3, true],
+  ])
+  const unlike = toRows([{ oldStart: 1, newStart: 1, lines: ['-return x', '+if (y) {'] }])
+  expect(unlike.map(r => (r.type === 'line' ? [r.left?.n ?? null, r.right?.n ?? null, r.paired] : r.type))).toEqual([[1, 1, false]])
 })
 
 test('CRLF のファイルの差分は、変わった行にも文脈の行にも \\r を残さずに並べる', () => {

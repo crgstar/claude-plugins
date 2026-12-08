@@ -1,4 +1,6 @@
+import { alignLines, sideBySide } from './intraline'
 import type { Messages } from './locale'
+import { wordSpans } from './look'
 
 export type Hunk = {
   oldStart: number
@@ -14,8 +16,9 @@ export type DiffSource = {
 
 export type Cell = { n: number; text: string; kind: 'same' | 'del' | 'add' }
 
+/** paired は、左の削除と右の追加が似ていて対になる行。変わった部分を塗るのはこの行だけ。 */
 export type Row =
-  | { type: 'line'; left: Cell | null; right: Cell | null }
+  | { type: 'line'; left: Cell | null; right: Cell | null; paired: boolean }
   | { type: 'gap'; skipped: number }
 
 /** 前後に足す行数の段階。atom には段階の番号を持つ（JSON に Infinity を置けないため）。 */
@@ -124,7 +127,8 @@ export function expandHunks(originalFile: string, hunks: readonly Hunk[], extra:
 }
 
 /**
- * ハンクの並びを、左に変更前・右に変更後を置いた行にする。削除と追加は同じ行に並べ、余った側は空ける。
+ * ハンクの並びを、左に変更前・右に変更後を置いた行にする。続く削除と追加は、似ている行どうしを対にして同じ行に並べる。
+ * 対にならない行の並べ方は sideBySide に従う。
  * ハンクの間と先頭、`oldTotal` が分かれば末尾にも、省いた行数の行を挟む。
  */
 export function toRows(hunks: readonly Hunk[], oldTotal?: number): Row[] {
@@ -138,8 +142,14 @@ export function toRows(hunks: readonly Hunk[], oldTotal?: number): Row[] {
     let dels: Cell[] = []
     let adds: Cell[] = []
     const flush = () => {
-      for (let i = 0; i < Math.max(dels.length, adds.length); i++)
-        rows.push({ type: 'line', left: dels[i] ?? null, right: adds[i] ?? null })
+      const pairs = alignLines(dels.map(c => c.text), adds.map(c => c.text))
+      for (const r of sideBySide(dels.length, adds.length, pairs))
+        rows.push({
+          type: 'line',
+          left: r.del === null ? null : dels[r.del]!,
+          right: r.add === null ? null : adds[r.add]!,
+          paired: r.paired,
+        })
       dels = []
       adds = []
     }
@@ -149,7 +159,12 @@ export function toRows(hunks: readonly Hunk[], oldTotal?: number): Row[] {
       else if (line.startsWith('+')) adds.push({ n: newNo++, text, kind: 'add' })
       else if (line.startsWith(' ')) {
         flush()
-        rows.push({ type: 'line', left: { n: oldNo++, text, kind: 'same' }, right: { n: newNo++, text, kind: 'same' } })
+        rows.push({
+          type: 'line',
+          left: { n: oldNo++, text, kind: 'same' },
+          right: { n: newNo++, text, kind: 'same' },
+          paired: false,
+        })
       }
     }
     flush()
@@ -165,7 +180,7 @@ export const HATCH = '╱'.repeat(160)
 /**
  * 描くツリーのノード数と文字数の見積もり。要素 1 つと文字列 1 つが、それぞれ 1 ノードに数えられる。
  * 1 セルの 6 ノードは、左右表示のセルにも、1 列表示の 1 行（行の Box・番号の Text と文字列・印の Text と文字列・Code）にも足りる。
- * word のとき、削除と追加が対になるセルは、変わった部分ごとの Box と Code に分かれて 12 ノードになる。
+ * word のとき、対になる行のセルは部分ごとの Box と Code に分かれる。上限を超えないよう、部分ごとに 3 ノードと多めに数える。
  */
 export function treeCost(
   rows: readonly Row[],
@@ -182,11 +197,14 @@ export function treeCost(
     }
     nodes += 3
     chars += 60
-    const paired = word && row.left?.kind === 'del' && row.right?.kind === 'add'
-    for (const cell of [row.left, row.right])
+    const spans = word && row.paired && row.left !== null && row.right !== null ? wordSpans(row.left.text, row.right.text, path) : null
+    for (const [cell, parts] of [
+      [row.left, spans?.before.length ?? 1],
+      [row.right, spans?.after.length ?? 1],
+    ] as const)
       if (cell !== null) {
-        nodes += paired ? 12 : 6
-        chars += cell.text.length + path.length + 30
+        nodes += spans === null ? 6 : 6 + 3 * parts
+        chars += cell.text.length + (path.length + 30) * parts
       } else if (hatch) {
         nodes += 3
         chars += HATCH.length + 40

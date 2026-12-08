@@ -2,7 +2,7 @@ import type { On, SessionMessage } from 'claude-code'
 import { expect, mock, test, type Engine } from 'claude-code/testing'
 
 import { MESSAGES } from './locale'
-import { HATCH_COLOR, styleSpec } from './look'
+import { DEFAULT_STYLE, HATCH_COLOR, styleSpec } from './look'
 import { touchKey } from './touches'
 import { commandIntent, countLabel, listCost, pageOf, pageSpan, rangeLabel, rangeOf, rangeOptions, rangeValue, shownFiles, sortAsked, toggled, turnPages } from './register'
 
@@ -71,7 +71,7 @@ test('Edit の結果を左右に並べ、上の行は増減と、前後を広げ
   japanese(on)
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...EDIT_RESULT, surface })
-    expect((await ui.findAll({ type: 'Code' })).length).toBe(6)
+    expect((await ui.findAll({ type: 'Code' })).length).toBe(8)
     expect(await ui.find({ type: 'Text', text: '+1' })).toBeDefined()
     expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toEqual(['context', 'layout'])
     expect(labelOf(await ui.find({ key: 'layout' }))).toBe('1 列')
@@ -100,8 +100,32 @@ test('並べ方のボタンで、会話の中の差分をすべて 1 列と左�
   expect(labelOf(await second.find({ key: 'layout' }))).toBe('左右')
   await second.unmount()
   await ui.press({ key: 'layout' })
-  expect((await ui.findAll({ type: 'Code' })).length).toBe(6)
+  expect((await ui.findAll({ type: 'Code' })).length).toBe(8)
   await ui.unmount()
+})
+
+test('会話の 1 列表示では、変わった部分を塗るのは行が幅に収まるときだけで、収まらない行と、全画面表示や幅が分からないときは塗らずに折り返す', async ($, on) => {
+  engine(on)
+  stubStore(on)
+  const layout = await $.ui.mount({ ...EDIT_RESULT, surface: 'terminal' })
+  await layout.press({ key: 'layout' })
+  await layout.unmount()
+  const wordAdd = styleSpec(DEFAULT_STYLE).word!.add
+  const painted = async (ui: { findAll: (q: { type: 'Box' }) => Promise<{ props: Record<string, unknown> }[]> }) =>
+    (await ui.findAll({ type: 'Box' })).some(b => b.props.backgroundColor === wordAdd)
+  const wide = await $.ui.mount({ ...EDIT_RESULT, surface: 'terminal', viewport: { columns: 80, rows: 40, isFullscreen: false } })
+  expect(await painted(wide)).toBe(true)
+  await wide.unmount()
+  const docked = await $.ui.mount({ ...EDIT_RESULT, surface: 'terminal', viewport: { columns: 200, rows: 40, isFullscreen: true } })
+  expect(await painted(docked)).toBe(false)
+  await docked.unmount()
+  const narrow = await $.ui.mount({ ...EDIT_RESULT, surface: 'terminal', viewport: { columns: 16, rows: 40, isFullscreen: false } })
+  expect(await painted(narrow)).toBe(false)
+  expect((await narrow.findAll({ type: 'Code' })).map(c => c.props.wrap)).toEqual(['wrap', 'wrap', 'wrap', 'wrap'])
+  await narrow.unmount()
+  const unknown = await $.ui.mount({ ...EDIT_RESULT, surface: 'terminal' })
+  expect(await painted(unknown)).toBe(false)
+  await unknown.unmount()
 })
 
 test('左右表示で片側が空の行は、薄い斜線で埋める', async ($, on) => {
@@ -140,7 +164,7 @@ test('/session-delta off のあとは標準の表示だけで何も足さず、o
 
   await $.command.run({ ...RUN, command: 'session-delta', args: 'on' })
   ui = await $.ui.mount({ ...EDIT_RESULT, surface: 'terminal' })
-  expect((await ui.findAll({ type: 'Code' })).length).toBe(6)
+  expect((await ui.findAll({ type: 'Code' })).length).toBe(8)
   await ui.unmount()
 })
 
@@ -234,7 +258,7 @@ test('ファイルの途中の差分は、前後に省いた行数を挟んで�
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...EDIT_RESULT, props, surface })
     expect(await ui.find({ type: 'Text', text: 'engine' })).toBeUndefined()
-    expect((await ui.findAll({ type: 'Code' })).length).toBe(14)
+    expect((await ui.findAll({ type: 'Code' })).length).toBe(16)
     expect((await ui.findAll({ type: 'Text', text: /⋯ \d+ 行/ })).map(t => t.text.trim())).toEqual(['⋯ 6 行', '⋯ 7 行'])
     await ui.unmount()
   }
@@ -254,31 +278,36 @@ const LOOK = {
   },
 } as const
 
-test('色の案のパネルは案を並べ、選んだ案を会話の中の差分に使う', async ($, on) => {
+test('色の案のパネルは案を並べ、既定は変わった部分を塗る案で、選んだ案を会話の中の差分に使う', async ($, on) => {
   engine(on)
   japanese(on)
   stubStore(on)
   for (const surface of ['terminal', 'desktop'] as const) {
     const pane = await $.ui.mount({ ...LOOK, surface })
-    expect(await pane.find({ key: 'style-soft' })).toBeUndefined()
-    expect(await pane.find({ key: 'style-word' })).toBeDefined()
+    expect(await pane.find({ key: 'style-word' })).toBeUndefined()
+    expect(await pane.find({ key: 'style-soft' })).toBeDefined()
     expect(await pane.find({ type: 'Text', text: 'ごく淡色の背景' })).toBeDefined()
     expect(await pane.find({ key: 'close' })).toBeUndefined()
     await pane.unmount()
   }
 
+  const wordAdd = styleSpec('word').word!.add
+  const before = await $.ui.mount({ ...EDIT_RESULT, surface: 'terminal' })
+  const sources = (await before.findAll({ type: 'Code' })).map(c => c.props.source)
+  expect(sources).toEqual(['const a = 1', 'const a = 1', 'const b = ', '2', 'const b = ', '3', 'export { a }', 'export { a }'])
+  expect((await before.findAll({ type: 'Box' })).some(b => b.props.backgroundColor === wordAdd)).toBe(true)
+  await before.unmount()
+
   const pane = await $.ui.mount({ ...LOOK, surface: 'terminal' })
-  await pane.press({ key: 'style-word' })
-  expect(await pane.find({ key: 'style-word' })).toBeUndefined()
-  expect(await pane.find({ key: 'style-soft' })).toBeDefined()
+  await pane.press({ key: 'style-soft' })
+  expect(await pane.find({ key: 'style-soft' })).toBeUndefined()
+  expect(await pane.find({ key: 'style-word' })).toBeDefined()
   await pane.unmount()
 
-  const ui = await $.ui.mount({ ...EDIT_RESULT, surface: 'terminal' })
-  const sources = (await ui.findAll({ type: 'Code' })).map(c => c.props.source)
-  expect(sources).toEqual(['const a = 1', 'const a = 1', 'const b = ', '2', 'const b = ', '3', 'export { a }', 'export { a }'])
-  const wordAdd = styleSpec('word').word!.add
-  expect((await ui.findAll({ type: 'Box' })).some(b => b.props.backgroundColor === wordAdd)).toBe(true)
-  await ui.unmount()
+  const after = await $.ui.mount({ ...EDIT_RESULT, surface: 'terminal' })
+  expect((await after.findAll({ type: 'Code' })).length).toBe(6)
+  expect((await after.findAll({ type: 'Box' })).some(b => b.props.backgroundColor === wordAdd)).toBe(false)
+  await after.unmount()
 })
 
 test('/session-delta colors で色の案のパネルを開く', async ($, on) => {
@@ -1134,9 +1163,6 @@ test('変更されたファイルが多いときは、一覧の行の分を差�
   const gitDiff = Array.from({ length: 500 }, (_, i) => block(i).join('\n')).join('\n') + '\n'
   const numstat = Array.from({ length: 500 }, (_, i) => `${pairs(i)}\t${pairs(i)}\t${rel(i)}\0`).join('')
   const { clock } = stubOverview(on, { gitDiff, numstat })
-  const look = await $.ui.mount({ ...LOOK, surface: 'terminal' })
-  await look.press({ key: 'style-word' })
-  await look.unmount()
   const ui = await openList($, clock)
   await ui.press({ key: 'toggle-all' })
   await clock.settle()

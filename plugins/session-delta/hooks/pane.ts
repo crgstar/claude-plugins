@@ -1,4 +1,5 @@
 import { oldSpan, stripCr, type Hunk } from './diff'
+import { alignLines } from './intraline'
 
 export type UnifiedRow = { old: number | null; new: number | null; kind: 'same' | 'del' | 'add'; text: string }
 
@@ -17,7 +18,7 @@ export function toUnifiedRows(hunks: readonly Hunk[]): UnifiedRow[] {
   return rows
 }
 
-/** 続けて並ぶ削除の塊と追加の塊を、前から順に 1 対 1 で対にし、相手の行の添字を返す。余った行は null。 */
+/** 続けて並ぶ削除の塊と追加の塊で、似ている行どうしを順序を保って対にし、相手の行の添字を返す。対にならない行は null。 */
 export function pairRows(rows: readonly UnifiedRow[]): (number | null)[] {
   const partner: (number | null)[] = rows.map(() => null)
   let i = 0
@@ -30,9 +31,9 @@ export function pairRows(rows: readonly UnifiedRow[]): (number | null)[] {
     while (i < rows.length && rows[i]!.kind === 'del') dels.push(i++)
     const adds: number[] = []
     while (i < rows.length && rows[i]!.kind === 'add') adds.push(i++)
-    for (let k = 0; k < Math.min(dels.length, adds.length); k++) {
-      partner[dels[k]!] = adds[k]!
-      partner[adds[k]!] = dels[k]!
+    for (const [d, a] of alignLines(dels.map(k => rows[k]!.text), adds.map(k => rows[k]!.text))) {
+      partner[dels[d]!] = adds[a]!
+      partner[adds[a]!] = dels[d]!
     }
   }
   return partner

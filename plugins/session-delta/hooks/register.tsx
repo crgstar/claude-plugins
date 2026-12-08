@@ -351,7 +351,7 @@ function fragments(el: El, path: string, spans: readonly Span[], color: string) 
         const text = expandTabs(span.text)
         return (
           <Box width={cellWidth(text)} flexShrink={0} backgroundColor={span.changed ? color : undefined}>
-            <Code source={text} path={path} wrap="truncate-end" />
+            {span.plain ? <Code source={text} wrap="truncate-end" /> : <Code source={text} path={path} wrap="truncate-end" />}
           </Box>
         )
       })}
@@ -367,10 +367,10 @@ function cellTree(el: El, path: string, cell: Cell, partner: Cell | null, width:
       {cell.kind === 'add' ? '+ ' : cell.kind === 'del' ? '- ' : '  '}
     </Text>
   )
-  if (spec.word !== undefined && cell.kind !== 'same' && partner !== null && partner.kind !== 'same') {
+  if (spec.word !== undefined && cell.kind !== 'same' && partner !== null) {
     const spans =
-      cell.kind === 'del' ? wordSpans(cell.text, partner.text).before : wordSpans(partner.text, cell.text).after
-    return [number, fragments(el, path, spans, spec.word[cell.kind])]
+      cell.kind === 'del' ? wordSpans(cell.text, partner.text, path).before : wordSpans(partner.text, cell.text, path).after
+    return [number, marker, fragments(el, path, spans, spec.word[cell.kind])]
   }
   return [number, marker, <Code source={cell.text === '' ? ' ' : cell.text} path={path} wrap="truncate-end" />]
 }
@@ -407,7 +407,7 @@ function rowsTree(el: El, path: string, rows: readonly Row[], spec: StyleSpec, h
                         {HATCH}
                       </Text>
                     ))
-                  : cellTree(el, path, cell, side === 0 ? row.right : row.left, width, spec)}
+                  : cellTree(el, path, cell, row.paired ? (side === 0 ? row.right : row.left) : null, width, spec)}
               </Box>
             ))}
           </Box>
@@ -417,17 +417,22 @@ function rowsTree(el: El, path: string, rows: readonly Row[], spec: StyleSpec, h
   )
 }
 
-function unifiedTree(el: El, path: string, rows: readonly UnifiedRow[], spec: StyleSpec, numberCols?: number) {
+/**
+ * `columns` は 1 行に使える列数。変わった部分を塗る行は折り返せないので、対の片方でも収まらない行と、列数が分からないときは、
+ * 対の両方を塗らずに折り返して描く。
+ */
+function unifiedTree(el: El, path: string, rows: readonly UnifiedRow[], spec: StyleSpec, numberCols?: number, columns?: number) {
   const { Box, Text, Code } = el
   const width = numberCols ?? numberWidth(rows.flatMap(r => [r.old ?? 0, r.new ?? 0]))
   const pad = (n: number | null) => (n === null ? ' '.repeat(width) : String(n).padStart(width))
   const partner = pairRows(rows)
+  const fits = (text: string) => columns !== undefined && cellWidth(expandTabs(text)) <= columns - (2 * width + 4)
   const body = (row: UnifiedRow, i: number) => {
     const other = partner[i]
-    if (spec.word === undefined || row.kind === 'same' || other === null || other === undefined)
+    const pair = other === null || other === undefined ? null : rows[other]!
+    if (spec.word === undefined || row.kind === 'same' || pair === null || !fits(row.text) || !fits(pair.text))
       return <Code source={row.text === '' ? ' ' : row.text} path={path} wrap="wrap" />
-    const pair = rows[other]!
-    const spans = row.kind === 'del' ? wordSpans(row.text, pair.text).before : wordSpans(pair.text, row.text).after
+    const spans = row.kind === 'del' ? wordSpans(row.text, pair.text, path).before : wordSpans(pair.text, row.text, path).after
     return fragments(el, path, spans, spec.word[row.kind])
   }
   return (
@@ -449,14 +454,31 @@ function unifiedTree(el: El, path: string, rows: readonly UnifiedRow[], spec: St
   )
 }
 
-function hunksTree(el: El, path: string, hunks: readonly Hunk[], gaps: readonly number[], spec: StyleSpec, m: Messages) {
+function hunksTree(
+  el: El,
+  path: string,
+  hunks: readonly Hunk[],
+  gaps: readonly number[],
+  spec: StyleSpec,
+  m: Messages,
+  columns?: number,
+) {
   const { Text } = el
   const width = numberWidth(toUnifiedRows(hunks).flatMap(r => [r.old ?? 0, r.new ?? 0]))
   return hunks.map((hunk, i) => [
     gaps[i]! > 0 && <Text dimColor>{`  ⋯ ${m.skippedLines(gaps[i]!)}`}</Text>,
-    unifiedTree(el, path, toUnifiedRows([hunk]), spec, width),
+    unifiedTree(el, path, toUnifiedRows([hunk]), spec, width, columns),
   ])
 }
+
+/** 会話の中のツールの結果は、行頭の `⎿` の分だけ字下げされる。その幅。 */
+const RESULT_INDENT = 6
+/**
+ * 会話の中の差分の 1 行に使える列数。全画面表示、または全画面かどうか不明なときは undefined。
+ * 横にペインが並びうるのに viewport.columns がその幅を引かないため、幅が分からない。
+ */
+const chatColumns = (viewport: { columns: number; isFullscreen?: boolean } | undefined) =>
+  viewport === undefined || viewport.isFullscreen !== false ? undefined : viewport.columns - RESULT_INDENT
 
 export const register: Register = on => {
   localeRead = null
@@ -574,7 +596,15 @@ export const register: Register = on => {
       if (layout === 'split')
         return rowsTree(el, file.path, currentTurn === '' ? rows : rows.filter(r => r.type === 'line'), spec, hatch, m)
       // ターン表示のハンクは複数の Edit をつないだもので、間の行数に意味がないので省略行を出さない。
-      return hunksTree(el, file.path, file.hunks, currentTurn === '' ? hunkGaps(file.hunks) : file.hunks.map(() => 0), spec, m)
+      return hunksTree(
+        el,
+        file.path,
+        file.hunks,
+        currentTurn === '' ? hunkGaps(file.hunks) : file.hunks.map(() => 0),
+        spec,
+        m,
+        e.props.bodyColumns,
+      )
     }
     // 展開したファイルの差分だけを読むので、hunks が null のファイルは展開時に読み直す。
     const toggle = (file: OverviewFile) => async () => {
@@ -972,7 +1002,7 @@ export const register: Register = on => {
         </Box>
         {layout === 'split'
           ? rowsTree(el, source.filePath, view.rows, spec, view.hatch, m)
-          : hunksTree(el, source.filePath, view.hunks, hunkGaps(view.hunks), spec, m)}
+          : hunksTree(el, source.filePath, view.hunks, hunkGaps(view.hunks), spec, m, chatColumns(e.viewport))}
       </Box>
     )
   })

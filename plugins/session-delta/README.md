@@ -4,7 +4,7 @@
 
 Shows what Claude changed in your session, in two places. It also lists the links in Claude's replies in a pane.
 
-**In the conversation**, the results of Edit and Write are drawn side by side: the old lines on the left, the new lines on the right, and a faint hatch where one side has no line. The row above each diff has two buttons:
+**In the conversation**, the results of Edit and Write are drawn side by side: the old lines on the left, the new lines on the right, and a faint hatch where one side has no line. A removed line and an added line that are alike sit on the same row, and the words that changed in them are drawn in a stronger color (`/session-delta colors` switches to a color option without it). The row above each diff has two buttons:
 
 - Widen the context: changes only → 10 more lines on each side → the whole file
 - Switch every diff in the conversation between side by side and unified (old and new lines on separate rows)
@@ -56,6 +56,8 @@ claude plugin install session-delta@crgstar
 - A file outside git that Claude edited before the plugin was loaded in that session shows "diff unavailable", since there is no copy of its earlier content.
 - Claude Code does not let plugins run commands that name its settings files, so changes to those files show "diff unavailable".
 - Diffs too large to draw are left to the standard view.
+- When a changed word falls inside a string or a comment, that string or comment is drawn without syntax colors on that line.
+- In the unified layout, a line wider than the view, or any line when the width is unknown, is wrapped and drawn without coloring the changed words. In the conversation this also holds in fullscreen, where the width of a pane docked beside it cannot be subtracted.
 - The link list holds only links in the text of Claude's replies. Links in your messages and in tool inputs and outputs (search results, command output, subagent reports and so on) are not listed.
 - The link list is saved with the conversation. A resumed session continues it, and `/clear` empties it. Links from replies that a compaction removed from the conversation stay listed. Replies from before the plugin was loaded are read only from the newest 4096 entries of the conversation, so links in older replies, or in replies a compaction removed, are not listed. When the list outgrows what can be saved, the oldest links are dropped.
 - The colors assume a dark terminal background.

@@ -12,9 +12,15 @@ test('1 列の行は、削除に変更前の番号、追加に変更後の番号
   ])
 })
 
-test('続く削除と追加を前から対にし、余った行は相手なし', () => {
-  const rows = toUnifiedRows([{ oldStart: 1, newStart: 1, lines: [' a', '-b', '-c', '+B', ' d', '+e'] }])
+test('続く削除と追加で、似ている行どうしを対にし、対にならない行は相手なし', () => {
+  const rows = toUnifiedRows([
+    { oldStart: 1, newStart: 1, lines: [' a', '-const b = 1', '-return total', '+const b = 10', ' d', '+e'] },
+  ])
   expect(pairRows(rows)).toEqual([null, 3, null, 1, null, null])
+  const moved = toUnifiedRows([
+    { oldStart: 1, newStart: 1, lines: ['-return x', '-const age = user.age', '+if (y) {', '+const age = user.age ?? 0'] },
+  ])
+  expect(pairRows(moved)).toEqual([null, 3, null, 1])
 })
 
 test('各ハンクの前に省いた行数を数える', () => {
